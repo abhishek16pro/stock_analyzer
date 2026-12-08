@@ -1,0 +1,21 @@
+# Collector settings. The stocks to collect are chosen in the UI and stored in
+# Postgres (table `subscriptions`); there is no watchlist in this file.
+
+historical:
+  # resolution -> where to start when a newly subscribed stock has no data yet:
+  # a date ("2023-01-01") or a lookback from today ("5y", "18m", "90d").
+  # Later runs are incremental. Fyers Standard plan depth: ~5 years daily, ~1 year intraday.
+  # Fyers resolutions: D, 1, 2, 3, 5, 10, 15, 20, 30, 45, 60, 120, 180, 240
+  resolutions:
+    D: "5y"
+    "1": "1y"
+
+realtime:
+  tick_stream_maxlen: 50000      # raw ticks kept per symbol in Redis
+  candle_stream_maxlen: 11250    # 1-minute candles kept per symbol (~30 sessions)
+
+verification:
+  # Its daily trading days act as the NSE holiday calendar; always backfilled (daily only).
+  reference_symbol: NSE:NIFTY50-INDEX
+  daily_jump_pct: 20
+  thin_day_ratio: 0.8

@@ -1,0 +1,8 @@
+fyers-apiv3>=3.1.4
+pyotp>=2.9
+requests>=2.31
+psycopg[binary]>=3.1.18
+redis>=5.0
+python-dotenv>=1.0
+PyYAML>=6.0
+tzdata>=2024.1

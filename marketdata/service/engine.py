@@ -1,0 +1,362 @@
+"""Collector engine: the long-running brain behind the UI.
+
+Threads
+  worker     backfills subscribed stocks (DB-driven queue: subscriptions.backfill_status = 'pending')
+             and runs one-off tasks (login, symbol-master sync, verify). Everything that calls the
+             Fyers REST API runs here, so the 50 req/min limit is respected by construction.
+  streamer   keeps the websocket in line with the active subscriptions and the stream mode;
+             also runs the daily schedule (symbol sync before the open, EOD refresh + verify after).
+"""
+from __future__ import annotations
+
+import logging
+import queue
+import threading
+import time
+import traceback
+from collections import deque
+from datetime import date, datetime
+from datetime import time as dtime
+
+from .. import instruments as instr
+from .. import subscriptions as subs
+from .. import verify
+from ..auth import get_access_token
+from ..config import IST, load_settings
+from ..db import postgres as pg
+from ..historical import (MIN_REQUEST_INTERVAL, FyersApiError, HistoryFetcher, backfill_series, chunk_days,
+                          date_chunks)
+from ..realtime import MarketStream
+
+log = logging.getLogger(__name__)
+
+STREAM_MODES = ("auto", "on", "off")
+AUTO_STREAM_WINDOW = (dtime(9, 0), dtime(15, 35))   # IST, weekdays
+SYNC_AFTER = dtime(8, 30)                           # refresh symbol master each weekday after this
+EOD_AFTER = dtime(15, 45)                           # incremental backfill of everything + verify
+RECONNECT_AFTER_SEC = 90
+SCHEDULE_RETRY_SEC = 15 * 60                        # cooldown before re-trying a failed scheduled task
+
+
+def now_ist() -> datetime:
+    return datetime.now(IST)
+
+
+def in_auto_window(t: datetime | None = None) -> bool:
+    t = t or now_ist()
+    return t.weekday() < 5 and AUTO_STREAM_WINDOW[0] <= t.time() < AUTO_STREAM_WINDOW[1]
+
+
+class Engine:
+    def __init__(self):
+        self.settings = load_settings()
+        self.tasks: queue.Queue[tuple[str, dict]] = queue.Queue()
+        self.wake = threading.Event()          # new work for the worker
+        self.stream_dirty = threading.Event()  # subscriptions or mode changed
+        self.stopping = threading.Event()
+        self.current: dict | None = None
+        self.recent: deque[dict] = deque(maxlen=30)
+        self.worker_error: str | None = None
+        self.stream_mode = "auto"
+        self.stream: MarketStream | None = None
+        self.stream_error: str | None = None
+        self._stream_retry_at = 0.0
+        self._disconnected_since: float | None = None
+        self._fetcher: HistoryFetcher | None = None
+        self._fetcher_day: date | None = None
+        self._verify_after_drain = False
+        self._threads: list[threading.Thread] = []
+        self._sched_attempt: dict[str, float] = {}
+        self.started_at = now_ist()
+
+    # ------------------------------------------------------------ lifecycle
+
+    def start(self) -> None:
+        pg.init_schema()
+        with pg.connect(retries=10) as conn:
+            subs.reset_running(conn)
+            self.stream_mode = subs.get_setting(conn, "stream_mode", "auto")
+            have_instruments = conn.execute("SELECT count(*) FROM instruments").fetchone()[0]
+            last_eod = subs.get_setting(conn, "last_eod")
+        if not have_instruments:
+            self.enqueue("sync")
+        if last_eod != now_ist().date().isoformat():
+            self.enqueue("catchup")   # bring every subscription up to date after downtime
+        for target, name in ((self._worker_loop, "worker"), (self._stream_loop, "streamer")):
+            t = threading.Thread(target=target, name=name, daemon=True)
+            t.start()
+            self._threads.append(t)
+        log.info("Engine started (stream mode: %s)", self.stream_mode)
+
+    def shutdown(self) -> None:
+        log.info("Engine shutting down")
+        self.stopping.set()
+        self.wake.set()
+        self.stream_dirty.set()
+        if self.stream:
+            self.stream.stop()
+        for t in self._threads:
+            t.join(timeout=10)
+
+    # ------------------------------------------------------------ API-facing actions
+
+    def enqueue(self, kind: str, **params) -> None:
+        self.tasks.put((kind, params))
+        self.wake.set()
+
+    def change_subscriptions(self, add: list[str], remove: list[str]) -> dict:
+        with pg.connect() as conn:
+            res = subs.add(conn, add) if add else {"added": [], "unknown": []}
+            removed = subs.remove(conn, remove) if remove else 0
+        self.wake.set()
+        self.stream_dirty.set()
+        log.info("Subscriptions: +%d -%d (unknown: %s)", len(res["added"]), removed, res["unknown"][:5])
+        return {**res, "removed": removed}
+
+    def request_backfill(self, symbols: list[str] | None, full: bool) -> int:
+        with pg.connect() as conn:
+            n = subs.queue_backfill(conn, symbols, full)
+        self.wake.set()
+        return n
+
+    def set_stream_mode(self, mode: str) -> None:
+        if mode not in STREAM_MODES:
+            raise ValueError(f"mode must be one of {STREAM_MODES}")
+        with pg.connect() as conn:
+            subs.set_setting(conn, "stream_mode", mode)
+        self.stream_mode = mode
+        self._stream_retry_at = 0
+        self.stream_dirty.set()
+        log.info("Stream mode set to %s", mode)
+
+    # ------------------------------------------------------------ status
+
+    def status(self) -> dict:
+        with pg.connect() as conn:
+            counts = subs.queue_counts(conn)
+            new_pending = conn.execute(
+                "SELECT count(*) FROM subscriptions WHERE active AND backfill_status = 'pending'"
+                " AND backfilled_at IS NULL").fetchone()[0]
+        per_new = sum(len(list(date_chunks(start, now_ist().date(), chunk_days(res))))
+                      for res, start in self.settings.historical_resolutions.items())
+        per_refresh = len(self.settings.historical_resolutions)
+        eta = int((new_pending * per_new + (counts["pending"] - new_pending) * per_refresh) * MIN_REQUEST_INTERVAL)
+        waiting = [k for k, _ in list(self.tasks.queue)]
+        s = self.stream
+        stream = {
+            "mode": self.stream_mode,
+            "running": bool(s and s.running),
+            "connected": bool(s and s.connected()),
+            "symbols": len(s.symbols) if s and s.running else 0,
+            "ticks": s.writer.ticks if s and s.writer else 0,
+            "candles": s.writer.candles if s and s.writer else 0,
+            "dropped": s.writer.dropped if s and s.writer else 0,
+            "last_msg_at": (datetime.fromtimestamp(s.writer.last_msg_at, IST).isoformat(timespec="seconds")
+                            if s and s.writer and s.writer.last_msg_at else None),
+            "error": self.stream_error,
+            "auto_window": f"{AUTO_STREAM_WINDOW[0]:%H:%M}-{AUTO_STREAM_WINDOW[1]:%H:%M} IST weekdays",
+        }
+        return {
+            "worker": {"current": self.current, "queue": counts, "tasks_waiting": waiting,
+                       "eta_sec": eta, "error": self.worker_error, "recent": list(self.recent)[::-1][:15]},
+            "stream": stream,
+            "started_at": self.started_at.isoformat(timespec="seconds"),
+        }
+
+    # ------------------------------------------------------------ worker
+
+    def _fetcher_for_today(self) -> HistoryFetcher:
+        today = now_ist().date()
+        if self._fetcher is None or self._fetcher_day != today:
+            self._fetcher = HistoryFetcher()     # logs in (or reuses today's token)
+            self._fetcher_day = today
+        return self._fetcher
+
+    def _record(self, kind: str, target: str, ok: bool, message: str, started: float) -> None:
+        self.recent.append({"kind": kind, "target": target, "ok": ok, "message": message[:300],
+                            "finished_at": now_ist().isoformat(timespec="seconds"),
+                            "duration_sec": round(time.time() - started, 1)})
+
+    def _worker_loop(self) -> None:
+        while not self.stopping.is_set():
+            try:
+                kind, params = self.tasks.get_nowait()
+            except queue.Empty:
+                kind, params = None, None
+            try:
+                if kind:
+                    self._run_task(kind, params)
+                    continue
+                if self._backfill_next():
+                    continue
+                if self._verify_after_drain:
+                    self._verify_after_drain = False
+                    self.enqueue("verify", spot_check=1)
+                    continue
+                self.wake.wait(5)
+                self.wake.clear()
+            except Exception as exc:  # keep the worker alive no matter what
+                self.worker_error = f"{type(exc).__name__}: {exc}"
+                log.error("Worker error: %s\n%s", exc, traceback.format_exc())
+                self.current = None
+                self.stopping.wait(30)
+
+    def _run_task(self, kind: str, params: dict) -> None:
+        started = time.time()
+        self.current = {"kind": kind, "target": "", "started_at": now_ist().isoformat(timespec="seconds"),
+                        "detail": params}
+        try:
+            if kind == "login":
+                get_access_token(force=bool(params.get("force")))
+                self._fetcher = None   # pick up the new token
+                msg = "logged in"
+            elif kind == "sync":
+                res = instr.sync()
+                instr.sync_index_members()
+                with pg.connect() as conn:
+                    subs.set_setting(conn, "last_sync", now_ist().date().isoformat())
+                msg = f"{res['instruments']} instruments"
+            elif kind == "catchup":
+                with pg.connect() as conn:
+                    n = subs.queue_backfill(conn, None, False)
+                self._backfill_reference()
+                msg = f"queued {n} subscriptions for incremental refresh"
+            elif kind == "eod":
+                with pg.connect() as conn:
+                    n = subs.queue_backfill(conn, None, False)
+                    subs.set_setting(conn, "last_eod", now_ist().date().isoformat())
+                self._backfill_reference()
+                self._verify_after_drain = True
+                msg = f"queued {n} subscriptions; verify runs when done"
+            elif kind == "verify":
+                msg = self._verify(int(params.get("spot_check", 2)), not params.get("no_api"))
+            else:
+                msg = f"unknown task {kind}"
+            self.worker_error = None
+            self._record(kind, "", True, msg, started)
+            log.info("Task %s done: %s", kind, msg)
+        except Exception as exc:
+            self._record(kind, "", False, f"{type(exc).__name__}: {exc}", started)
+            log.error("Task %s failed: %s", kind, exc)
+        finally:
+            self.current = None
+
+    def _backfill_reference(self) -> None:
+        """Keep the calendar reference symbol's daily series current (used by verify)."""
+        ref = self.settings.reference_symbol
+        start = self.settings.historical_resolutions.get("D") or next(iter(self.settings.historical_resolutions.values()))
+        with pg.connect() as conn:
+            backfill_series(conn, self._fetcher_for_today(), ref, "D", start, now_ist().date())
+
+    def _backfill_next(self) -> bool:
+        with pg.connect() as conn:
+            claimed = subs.next_pending(conn)
+        if not claimed:
+            return False
+        symbol, full = claimed
+        started = time.time()
+        self.current = {"kind": "backfill", "target": symbol, "started_at": now_ist().isoformat(timespec="seconds"),
+                        "detail": {"full": full}}
+        parts, ok, err = [], True, None
+        try:
+            fetcher = self._fetcher_for_today()
+            with pg.connect() as conn:
+                for res, start in self.settings.historical_resolutions.items():
+                    self.current["detail"] = {"full": full, "resolution": res}
+                    n = backfill_series(conn, fetcher, symbol, res, start, now_ist().date(), full)
+                    parts.append(f"{res}: +{n}")
+        except FyersApiError as exc:
+            ok, err = False, str(exc)
+        except Exception as exc:
+            ok, err = False, f"{type(exc).__name__}: {exc}"
+            log.error("Backfill %s crashed: %s", symbol, traceback.format_exc())
+        msg = ", ".join(parts) if ok else err
+        with pg.connect() as conn:
+            subs.finish(conn, symbol, ok, msg)
+        self._record("backfill", symbol, ok, msg, started)
+        self.current = None
+        return True
+
+    def _verify(self, spot_check: int, use_api: bool) -> str:
+        with pg.connect() as conn:
+            symbols = subs.active_symbols(conn)
+        if not symbols:
+            return "no subscriptions to verify"
+        reports = verify.run(self.settings, symbols, list(self.settings.historical_resolutions),
+                             spot_days=spot_check, use_api=use_api,
+                             fetcher=self._fetcher_for_today() if use_api and spot_check else None)
+        verify.save_report(reports)
+        counts = {s: sum(r.status == s for r in reports) for s in ("ok", "warn", "fail")}
+        return f"{len(reports)} series: {counts['ok']} ok, {counts['warn']} warn, {counts['fail']} fail"
+
+    # ------------------------------------------------------------ streamer + schedule
+
+    def _stream_loop(self) -> None:
+        last_symbols_check = 0.0
+        symbols: list[str] = []
+        while not self.stopping.is_set():
+            try:
+                self._schedule()
+                if self.stream_dirty.is_set() or time.time() - last_symbols_check > 30:
+                    self.stream_dirty.clear()
+                    with pg.connect() as conn:
+                        symbols = subs.active_symbols(conn)
+                    last_symbols_check = time.time()
+                self._reconcile_stream(symbols)
+            except Exception as exc:
+                self.stream_error = f"{type(exc).__name__}: {exc}"
+                log.error("Stream manager error: %s", exc)
+            self.stream_dirty.wait(2)
+
+    def _reconcile_stream(self, symbols: list[str]) -> None:
+        want = bool(symbols) and (self.stream_mode == "on" or (self.stream_mode == "auto" and in_auto_window()))
+        running = bool(self.stream and self.stream.running)
+
+        if not want:
+            if running:
+                log.info("Stopping stream (mode=%s, symbols=%d, in window=%s)",
+                         self.stream_mode, len(symbols), in_auto_window())
+                self.stream.stop()
+            self._disconnected_since = None
+            return
+
+        if not running:
+            if time.time() < self._stream_retry_at:
+                return
+            try:
+                self.stream = self.stream or MarketStream(self.settings.tick_stream_maxlen,
+                                                          self.settings.candle_stream_maxlen)
+                self.stream.start(symbols)
+                self.stream_error = None
+            except Exception as exc:
+                self.stream_error = f"{type(exc).__name__}: {exc}"
+                self._stream_retry_at = time.time() + 60
+                log.error("Stream start failed (retry in 60s): %s", exc)
+                if self.stream and self.stream.running:
+                    self.stream.stop()
+            return
+
+        self.stream.update_symbols(symbols)
+        if self.stream.connected():
+            self._disconnected_since = None
+        else:
+            self._disconnected_since = self._disconnected_since or time.time()
+            if time.time() - self._disconnected_since > RECONNECT_AFTER_SEC:
+                log.warning("Websocket down for %ds; restarting it", RECONNECT_AFTER_SEC)
+                self.stream.stop()
+                self._disconnected_since = None
+
+    def _schedule(self) -> None:
+        now = now_ist()
+        if now.weekday() >= 5:
+            return
+        today = now.date().isoformat()
+        with pg.connect() as conn:
+            last_sync = subs.get_setting(conn, "last_sync")
+            last_eod = subs.get_setting(conn, "last_eod")
+        due = {"sync": now.time() >= SYNC_AFTER and last_sync != today,
+               "eod": now.time() >= EOD_AFTER and last_eod != today}
+        for kind, is_due in due.items():
+            if is_due and time.time() - self._sched_attempt.get(kind, 0) > SCHEDULE_RETRY_SEC:
+                self._sched_attempt[kind] = time.time()
+                self.enqueue(kind)

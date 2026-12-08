@@ -1,0 +1,13 @@
+Metadata-Version: 2.4
+Name: marketdata
+Version: 0.1.0
+Summary: Fyers market data layer: historical candles -> Postgres, realtime ticks -> Redis
+Requires-Python: <3.13,>=3.11
+Requires-Dist: fyers-apiv3>=3.1.4
+Requires-Dist: pyotp>=2.9
+Requires-Dist: requests>=2.31
+Requires-Dist: psycopg[binary]>=3.1.18
+Requires-Dist: redis>=5.0
+Requires-Dist: python-dotenv>=1.0
+Requires-Dist: PyYAML>=6.0
+Requires-Dist: tzdata>=2024.1

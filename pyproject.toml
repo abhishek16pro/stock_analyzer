@@ -1,0 +1,34 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "marketdata"
+version = "0.1.0"
+description = "Fyers market data layer: historical candles -> Postgres, realtime ticks -> Redis"
+requires-python = ">=3.11,<3.13"
+dependencies = [
+    "fyers-apiv3>=3.1.4",
+    "pyotp>=2.9",
+    "requests>=2.31",
+    "psycopg>=3.1.18",          # pure-Python impl + libpq.dll (binary wheel is blocked by App Control here)
+    "redis>=5.0",
+    "python-dotenv>=1.0",
+    "PyYAML>=6.0",
+    "tzdata>=2024.1",
+    "flask>=3.0",              # JSON API for the Next.js UI (pure Python: works under App Control)
+    "waitress>=3.0",
+    "numpy>=1.26",
+]
+
+[project.optional-dependencies]
+binary = ["psycopg[binary]>=3.1.18"]   # use where compiled wheels are allowed
+
+[project.scripts]
+marketdata = "marketdata.__main__:main"
+
+[tool.setuptools.packages.find]
+include = ["marketdata*"]
+
+[tool.setuptools.package-data]
+marketdata = ["db/schema.sql"]

@@ -1,0 +1,159 @@
+-- OHLCV candles for every symbol/resolution. ts is the candle START time (UTC-aware).
+-- Daily candles from Fyers are stamped at 00:00 IST of the trading day.
+CREATE TABLE IF NOT EXISTS candles (
+    symbol      TEXT             NOT NULL,
+    resolution  TEXT             NOT NULL,   -- 'D', '1', '5', '15', '60', ...
+    ts          TIMESTAMPTZ      NOT NULL,
+    open        DOUBLE PRECISION NOT NULL,
+    high        DOUBLE PRECISION NOT NULL,
+    low         DOUBLE PRECISION NOT NULL,
+    close       DOUBLE PRECISION NOT NULL,
+    volume      BIGINT           NOT NULL DEFAULT 0,
+    ingested_at TIMESTAMPTZ      NOT NULL DEFAULT now(),
+    PRIMARY KEY (symbol, resolution, ts)
+);
+
+-- One row per API request made by the collector (audit trail / debugging gaps).
+CREATE TABLE IF NOT EXISTS fetch_log (
+    id          BIGSERIAL   PRIMARY KEY,
+    symbol      TEXT        NOT NULL,
+    resolution  TEXT        NOT NULL,
+    range_from  DATE        NOT NULL,
+    range_to    DATE        NOT NULL,
+    rows        INTEGER     NOT NULL DEFAULT 0,
+    status      TEXT        NOT NULL,          -- ok | no_data | error
+    message     TEXT,
+    fetched_at  TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS fetch_log_series_idx ON fetch_log (symbol, resolution, fetched_at DESC);
+
+-- Results of `verify` runs, so data quality can be tracked over time.
+CREATE TABLE IF NOT EXISTS verification_runs (
+    id          BIGSERIAL   PRIMARY KEY,
+    run_at      TIMESTAMPTZ NOT NULL DEFAULT now(),
+    symbol      TEXT        NOT NULL,
+    resolution  TEXT        NOT NULL,
+    rows        BIGINT      NOT NULL,
+    first_ts    TIMESTAMPTZ,
+    last_ts     TIMESTAMPTZ,
+    status      TEXT        NOT NULL,          -- ok | warn | fail
+    details     JSONB       NOT NULL
+);
+
+-- Fyers symbol master (NSE cash market), refreshed daily by the service.
+CREATE TABLE IF NOT EXISTS instruments (
+    symbol          TEXT PRIMARY KEY,               -- NSE:SBIN-EQ
+    ticker          TEXT NOT NULL,                  -- SBIN
+    name            TEXT NOT NULL,
+    series          TEXT,                           -- EQ, BE, SM, INDEX, ...
+    category        TEXT NOT NULL,                  -- equity | sme | etf | index | other
+    instrument_type SMALLINT,
+    isin            TEXT,
+    fytoken         TEXT,
+    lot_size        INTEGER,
+    tick_size       DOUBLE PRECISION,
+    exchange        TEXT NOT NULL DEFAULT 'NSE',
+    listed          BOOLEAN NOT NULL DEFAULT TRUE,  -- false once it disappears from the master
+    updated_at      TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS instruments_category_idx ON instruments (category, ticker);
+
+-- The user's selected stocks. This is the single source of truth for what gets
+-- backfilled and streamed (no watchlist in config files).
+CREATE TABLE IF NOT EXISTS subscriptions (
+    symbol           TEXT PRIMARY KEY REFERENCES instruments (symbol),
+    active           BOOLEAN     NOT NULL DEFAULT TRUE,
+    added_at         TIMESTAMPTZ NOT NULL DEFAULT now(),
+    updated_at       TIMESTAMPTZ NOT NULL DEFAULT now(),
+    backfill_status  TEXT        NOT NULL DEFAULT 'pending',   -- pending | running | done | error
+    backfill_message TEXT,
+    backfill_full    BOOLEAN     NOT NULL DEFAULT FALSE,       -- next backfill ignores existing data
+    backfilled_at    TIMESTAMPTZ
+);
+CREATE INDEX IF NOT EXISTS subscriptions_queue_idx ON subscriptions (backfill_status, updated_at) WHERE active;
+
+-- Small key/value store for service settings and bookkeeping (stream mode, last EOD run, ...).
+CREATE TABLE IF NOT EXISTS app_settings (
+    key        TEXT PRIMARY KEY,
+    value      JSONB       NOT NULL,
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+-- Index constituents (e.g. NIFTY 50) from niftyindices.com, used as backtest universes.
+CREATE TABLE IF NOT EXISTS index_members (
+    index_name TEXT        NOT NULL,
+    symbol     TEXT        NOT NULL,
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    PRIMARY KEY (index_name, symbol)
+);
+
+-- Backtests ------------------------------------------------------------------
+CREATE TABLE IF NOT EXISTS backtest_runs (
+    id          BIGSERIAL   PRIMARY KEY,
+    created_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
+    finished_at TIMESTAMPTZ,
+    strategy    TEXT        NOT NULL,
+    name        TEXT,
+    params      JSONB       NOT NULL,
+    symbols     TEXT[]      NOT NULL,
+    start_date  DATE,
+    end_date    DATE,
+    status      TEXT        NOT NULL DEFAULT 'running',   -- running | done | error
+    error       TEXT,
+    metrics     JSONB,          -- headline stats
+    breakdown   JSONB,          -- per symbol / per trade kind / monthly
+    equity      JSONB           -- [[date, daily_pnl, cumulative], ...]
+);
+
+CREATE TABLE IF NOT EXISTS backtest_trades (
+    run_id      BIGINT      NOT NULL REFERENCES backtest_runs (id) ON DELETE CASCADE,
+    seq         INTEGER     NOT NULL,
+    symbol      TEXT        NOT NULL,
+    day         DATE        NOT NULL,
+    kind        TEXT        NOT NULL,      -- breakout | reversal
+    side        SMALLINT    NOT NULL,      -- 1 long, -1 short
+    entry_ts    TIMESTAMPTZ NOT NULL,
+    entry       DOUBLE PRECISION NOT NULL,
+    stop        DOUBLE PRECISION NOT NULL,
+    target      DOUBLE PRECISION,
+    exit_ts     TIMESTAMPTZ NOT NULL,
+    exit        DOUBLE PRECISION NOT NULL,
+    reason      TEXT        NOT NULL,      -- target | stop | reversal | eod
+    retested    BOOLEAN     NOT NULL,
+    qty         INTEGER     NOT NULL,
+    pnl         DOUBLE PRECISION NOT NULL, -- rupees after costs
+    pnl_pct     DOUBLE PRECISION NOT NULL, -- % of entry value after costs
+    r_multiple  DOUBLE PRECISION NOT NULL,
+    range_high  DOUBLE PRECISION NOT NULL,
+    range_low   DOUBLE PRECISION NOT NULL,
+    PRIMARY KEY (run_id, seq)
+);
+
+CREATE TABLE IF NOT EXISTS backtest_sweeps (
+    id          BIGSERIAL   PRIMARY KEY,
+    created_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
+    finished_at TIMESTAMPTZ,
+    strategy    TEXT        NOT NULL,
+    name        TEXT,
+    base_params JSONB       NOT NULL,
+    grid        JSONB       NOT NULL,      -- param -> list of values
+    symbols     TEXT[]      NOT NULL,
+    start_date  DATE,
+    end_date    DATE,
+    split_date  DATE,                      -- in-sample < split <= out-of-sample
+    status      TEXT        NOT NULL DEFAULT 'running',
+    error       TEXT,
+    total       INTEGER     NOT NULL DEFAULT 0,
+    done        INTEGER     NOT NULL DEFAULT 0
+);
+
+CREATE TABLE IF NOT EXISTS backtest_sweep_results (
+    sweep_id    BIGINT  NOT NULL REFERENCES backtest_sweeps (id) ON DELETE CASCADE,
+    combo       INTEGER NOT NULL,
+    params      JSONB   NOT NULL,          -- only the swept keys
+    is_metrics  JSONB   NOT NULL,          -- in-sample
+    oos_metrics JSONB   NOT NULL,          -- out-of-sample
+    all_metrics JSONB   NOT NULL,
+    score       DOUBLE PRECISION,
+    PRIMARY KEY (sweep_id, combo)
+);

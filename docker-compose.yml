@@ -1,0 +1,39 @@
+services:
+  postgres:
+    # TimescaleDB = PostgreSQL + time-series extension (candles become a hypertable).
+    image: timescale/timescaledb:latest-pg16
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: engine
+      POSTGRES_PASSWORD: ${PG_PASSWORD:-engine}   # set PG_PASSWORD in .env on a server (and in POSTGRES_DSN)
+      POSTGRES_DB: market
+    ports:
+      # 5434/6380 on the host: 5432 (local PG18), 5433 and 6379 are used by other containers
+      # bound to 127.0.0.1: never expose the database to the network (Docker bypasses ufw)
+      - "127.0.0.1:${PG_PORT:-5434}:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U engine -d market"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+
+  redis:
+    image: redis:7-alpine
+    restart: unless-stopped
+    # AOF persistence so a restart mid-session doesn't lose the day's ticks
+    command: ["redis-server", "--appendonly", "yes", "--appendfsync", "everysec"]
+    ports:
+      - "127.0.0.1:${REDIS_PORT:-6380}:6379"
+    volumes:
+      - redisdata:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+volumes:
+  pgdata:
+  redisdata:

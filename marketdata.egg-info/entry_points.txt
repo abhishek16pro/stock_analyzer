@@ -1,0 +1,2 @@
+[console_scripts]
+marketdata = marketdata.__main__:main
