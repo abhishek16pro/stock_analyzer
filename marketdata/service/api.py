@@ -148,11 +148,19 @@ def instruments_list():
     q = (request.args.get("q") or "").strip()[:50]
     cats = [c for c in (request.args.get("category") or "").split(",") if c in instr.CATEGORIES]
     subscribed = request.args.get("subscribed", "all")
+    index = (request.args.get("index") or "").strip()[:50] or None
     limit = max(1, min(500, int(request.args.get("limit", 100))))
     offset = max(0, int(request.args.get("offset", 0)))
     with pg.connect() as conn:
-        total, rows = instr.search(conn, q, cats or None, subscribed, limit, offset)
+        total, rows = instr.search(conn, q, cats or None, subscribed, limit, offset, index)
     return jsonify(total=total, rows=rows)
+
+
+@app.get("/api/instruments/indices")
+def instruments_indices():
+    """Index lists (NIFTY 50, ...) for one-click selection on the Select stocks page."""
+    with pg.connect() as conn:
+        return jsonify(rows=instr.index_counts(conn))
 
 
 @app.post("/api/instruments/match")
@@ -160,8 +168,9 @@ def instruments_match():
     """All symbols for the current filter, used by 'select all N matching'."""
     b = _body()
     cats = [c for c in (b.get("category") or []) if c in instr.CATEGORIES]
+    index = str(b.get("index") or "").strip()[:50] or None
     with pg.connect() as conn:
-        symbols = instr.matching_symbols(conn, str(b.get("q") or "")[:50], cats or None)
+        symbols = instr.matching_symbols(conn, str(b.get("q") or "")[:50], cats or None, index=index)
     return jsonify(symbols=symbols)
 
 

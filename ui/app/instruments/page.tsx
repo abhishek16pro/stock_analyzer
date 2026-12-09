@@ -32,6 +32,10 @@ type Pending = Map<string, "add" | "remove">;
 /** What we know about a stock picked in the top table, so the Selected table can show it before Apply. */
 type Info = { symbol: string; ticker: string; name: string; category: Category | null };
 
+/** A row from POST /api/instruments/match ("select all matching" / one-click index selection). */
+type Matched = { symbol: string; subscribed: boolean; ticker: string; name: string; category: Category };
+const withInfo = (s: Matched) => ({ symbol: s.symbol, subscribed: s.subscribed, info: { symbol: s.symbol, ticker: s.ticker, name: s.name, category: s.category } });
+
 /** "NSE:RELIANCE-EQ" -> "RELIANCE" (for stocks added via "select all matching", whose details we don't hold). */
 const tickerOf = (symbol: string) => symbol.replace(/^[^:]*:/, "").replace(/-[A-Z0-9]+$/, "");
 
@@ -42,6 +46,7 @@ export default function InstrumentsPage() {
   const [query, setQuery] = useState("");
   const [q, setQ] = useState("");
   const [subscribed, setSubscribed] = useState<"all" | "yes" | "no">("no");
+  const [index, setIndex] = useState(""); // "" = any stock, else an index name ("NIFTY 50")
   const [page, setPage] = useState(0);
   const [pending, setPending] = useState<Pending>(new Map());
   const [addInfo, setAddInfo] = useState<Map<string, Info>>(new Map());
@@ -58,9 +63,10 @@ export default function InstrumentsPage() {
 
   const summary = usePoll<InstrumentSummary>("/api/instruments/summary", 5000);
   const listPath = useMemo(() => {
-    const p = new URLSearchParams({ q, category: cats.join(","), subscribed, limit: String(PAGE_SIZE), offset: String(page * PAGE_SIZE) });
+    const p = new URLSearchParams({ q, category: cats.join(","), subscribed, index, limit: String(PAGE_SIZE), offset: String(page * PAGE_SIZE) });
     return `/api/instruments?${p}`;
-  }, [q, cats, subscribed, page]);
+  }, [q, cats, subscribed, index, page]);
+  const indices = usePoll<{ rows: { name: string; total: number; subscribed: number }[] }>("/api/instruments/indices", 30000);
   const list = usePoll<{ total: number; rows: Instrument[] }>(listPath, 5000);
   const subs = usePoll<{ rows: Subscription[] }>("/api/subscriptions", 5000);
 
@@ -104,10 +110,27 @@ export default function InstrumentsPage() {
   async function selectAllMatching() {
     if (total > 300 && !confirm(`Select all ${int(total)} matching instruments?`)) return;
     try {
-      const { symbols } = await post<{ symbols: { symbol: string; subscribed: boolean }[] }>("/api/instruments/match", { q, category: cats });
+      const { symbols } = await post<{ symbols: Matched[] }>("/api/instruments/match", { q, category: cats, index });
       const fresh = symbols.filter((s) => !s.subscribed).length;
-      setMany(symbols, true);
+      setMany(symbols.map(withInfo), true);
       toast(`${int(fresh)} new instruments selected (${int(symbols.length - fresh)} already subscribed). Review, then Apply.`);
+    } catch (e) {
+      toast((e as Error).message, "err");
+    }
+  }
+
+  /** One click: tick every member of an index (e.g. NIFTY 50) and show that index in the table. */
+  async function selectIndex(name: string) {
+    try {
+      const { symbols } = await post<{ symbols: Matched[] }>("/api/instruments/match", { q: "", category: [], index: name });
+      const fresh = symbols.filter((s) => !isChecked(s.symbol, s.subscribed)).length;
+      setMany(symbols.map(withInfo), true);
+      setIndex(name);
+      setCats(["equity"]); // index members are regular equities
+      setQuery("");
+      setSubscribed("all");
+      setPage(0);
+      toast(fresh ? `${int(fresh)} ${name} stocks ticked. Press Apply to add them, then Download history.` : `All ${name} stocks are already selected.`);
     } catch (e) {
       toast((e as Error).message, "err");
     }
@@ -196,6 +219,17 @@ export default function InstrumentsPage() {
           {subscribed === "no" ? "Available stocks" : subscribed === "yes" ? "Selected stocks (search)" : "All stocks"}
           <span className="right muted">Tick stocks to add them to the Selected list, then Apply</span>
         </h2>
+        {!!indices.data?.rows.length && (
+          <div className="row" style={{ marginBottom: 10, flexWrap: "wrap" }}>
+            <span className="muted" style={{ fontSize: 13 }}>Quick select:</span>
+            {indices.data.rows.map((ix) => (
+              <button key={ix.name} className="small" onClick={() => selectIndex(ix.name)}
+                title={`Tick all ${ix.total} ${ix.name} stocks (${ix.subscribed} already selected), then press Apply`}>
+                {ix.name} <span className="muted">({ix.subscribed ? `${ix.subscribed}/${ix.total} selected` : ix.total})</span>
+              </button>
+            ))}
+          </div>
+        )}
         <div className="row" style={{ marginBottom: 12 }}>
           <div className="chips">
             {(Object.keys(CATEGORY_LABEL) as Category[]).map((c) => (
@@ -223,6 +257,21 @@ export default function InstrumentsPage() {
             style={{ width: 280 }}
             autoFocus
           />
+          <select
+            value={index}
+            onChange={(e) => {
+              setIndex(e.target.value);
+              setPage(0);
+            }}
+            title="Show only the stocks of an index"
+          >
+            <option value="">Any stock</option>
+            {(indices.data?.rows || []).map((ix) => (
+              <option key={ix.name} value={ix.name}>
+                {ix.name} ({ix.total})
+              </option>
+            ))}
+          </select>
           <select
             value={subscribed}
             onChange={(e) => {

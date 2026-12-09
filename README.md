@@ -48,7 +48,7 @@ cd ui; npm start                   # http://localhost:3000   (npm run dev for de
 ```
 
 Then open <http://localhost:3000>:
-- **Select stocks**: search and filter, tick the stocks you want, click **Apply**, then **Download** their history.
+- **Select stocks**: search and filter, tick the stocks you want, click **Apply**, then **Download** their history. **Quick select** (NIFTY 50, NIFTY NEXT 50, NIFTY BANK) ticks a whole index in one click; the index dropdown shows only that index's stocks. Index lists come from niftyindices.com and refresh with **Refresh symbol list**.
 - **Dashboard**: only your subscribed stocks, with download progress, live prices, candle coverage, and the stream mode.
 - **Verify**: data-quality checks and their latest results.
 - **Logs**: the service log.

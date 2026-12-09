@@ -124,9 +124,12 @@ def summary(conn) -> dict:
 
 
 def search(conn, q: str = "", categories: list[str] | None = None, subscribed: str = "all",
-           limit: int = 100, offset: int = 0) -> tuple[int, list[dict]]:
+           limit: int = 100, offset: int = 0, index: str | None = None) -> tuple[int, list[dict]]:
     where = ["i.listed"]
     params: list = []
+    if index:
+        where.append("i.symbol IN (SELECT symbol FROM index_members WHERE index_name = %s)")
+        params.append(index)
     if q:
         where.append("(i.ticker ILIKE %s OR i.name ILIKE %s OR i.symbol ILIKE %s)")
         like = f"%{q.strip()}%"
@@ -159,10 +162,11 @@ def search(conn, q: str = "", categories: list[str] | None = None, subscribed: s
     return total, out
 
 
-def matching_symbols(conn, q: str = "", categories: list[str] | None = None, cap: int = 5000) -> list[dict]:
+def matching_symbols(conn, q: str = "", categories: list[str] | None = None, cap: int = 5000,
+                     index: str | None = None) -> list[dict]:
     """All symbols matching a filter with their subscription state (for 'select all matching')."""
-    _, rows = search(conn, q, categories, "all", limit=cap, offset=0)
-    return [{"symbol": r["symbol"], "subscribed": r["subscribed"]} for r in rows]
+    _, rows = search(conn, q, categories, "all", limit=cap, offset=0, index=index)
+    return [{k: r[k] for k in ("symbol", "subscribed", "ticker", "name", "category")} for r in rows]
 
 
 # ------------------------------------------------------------------ index constituents
@@ -197,6 +201,16 @@ def sync_index_members() -> dict[str, int]:
     if out:
         log.info("Index constituents synced: %s", out)
     return out
+
+
+def index_counts(conn) -> list[dict]:
+    """Indices with how many of their members are listed and how many are already subscribed."""
+    rows = conn.execute("""
+        SELECT m.index_name, count(*), count(*) FILTER (WHERE s.active)
+          FROM index_members m JOIN instruments i ON i.symbol = m.symbol AND i.listed
+          LEFT JOIN subscriptions s ON s.symbol = m.symbol
+         GROUP BY 1 ORDER BY 1""").fetchall()
+    return [{"name": n, "total": t, "subscribed": sub} for n, t, sub in rows]
 
 
 def index_members(conn) -> dict[str, list[str]]:
