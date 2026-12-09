@@ -9,22 +9,15 @@ import {
 import { duration, int, num, ymdhm } from "@/lib/format";
 import { useToast } from "@/components/Toast";
 import { EquityChart } from "@/components/Charts";
+import {
+  MetricsTable, REGIME_LABEL, SETUP_LABEL, SETUPS, barTime, missing, pctv, pf, share, shortTicker, signed, toneOf, yesNo,
+} from "@/components/orb2-shared";
+import OrbManual, { type ManualPreset } from "@/components/OrbManual";
+
+/** Hand an optimised configuration to the "Backtest my settings" tab. */
+type UseSettings = (symbol: string, setup: "breakout" | "reversal", config: Record<string, number>, source: string) => void;
 
 // Every stock is optimised and reported on its own; nothing on this page adds trades up across stocks.
-
-const SETUPS: Orb2Setup[] = ["breakout", "reversal", "combined"];
-const SETUP_LABEL: Record<Orb2Setup, string> = { breakout: "Breakout", reversal: "Reversal", combined: "Combined" };
-const REGIME_LABEL: Record<string, string> = { trending: "Trending", sideways: "Sideways", high_vol: "High volatility" };
-
-const missing = (v: unknown) => v === null || v === undefined || Number.isNaN(Number(v));
-const signed = (v: number | null | undefined, d = 2) =>
-  missing(v) ? "–" : `${Number(v) > 0 ? "+" : ""}${new Intl.NumberFormat("en-IN", { minimumFractionDigits: d, maximumFractionDigits: d }).format(Number(v))}`;
-const toneOf = (v: number | null | undefined) => (missing(v) || !v ? "" : Number(v) > 0 ? "up" : "down");
-const pf = (v: number | null | undefined) => (!missing(v) && Number(v) >= 99 ? "∞" : num(v)); // 99 = no losing trades
-const pctv = (v: number | null | undefined) => (missing(v) ? "–" : `${num(v)}%`);
-const share = (v: number | null | undefined) => (missing(v) ? "–" : `${Math.round(Number(v) * 100)}%`);
-const yesNo = (v: boolean | null | undefined) => (v === null || v === undefined ? "–" : v ? "yes" : "no");
-const shortTicker = (s: string) => s.replace(/^NSE:/, "").replace(/-EQ$/, "");
 
 function verdictTone(v?: string | null) {
   if (!v || v === "not available") return "";
@@ -54,6 +47,15 @@ export default function OrbLabPage() {
   const [busy, setBusy] = useState(false);
 
   const [linkStock, setLinkStock] = useState<string | null>(null);
+  const [tab, setTab] = useState<"optimise" | "manual">("optimise");
+  const [preset, setPreset] = useState<ManualPreset | null>(null);
+  const loadSettings: UseSettings = (sym, setup, config, source) => {
+    const values: Record<string, number | string> = { ...config };
+    if (typeof config.last_entry === "number") values.last_entry = barTime(config.last_entry);
+    setPreset({ symbol: sym, setup, values, source, nonce: Date.now() });
+    setTab("manual");
+    window.scrollTo({ top: 0 });
+  };
   const m = meta.data;
   const rows = studies.data?.rows || [];
   useEffect(() => { // deep link: /orb-lab?study=3&stock=NSE:INFY-EQ
@@ -61,6 +63,7 @@ export default function OrbLabPage() {
     const sid = Number(q.get("study"));
     if (sid) setStudyId(sid);
     setLinkStock(q.get("stock"));
+    if (q.get("tab") === "manual") setTab("manual");
   }, []);
   useEffect(() => { // open the newest study by default
     if (studyId === null && rows.length) setStudyId(rows[0].id);
@@ -99,15 +102,27 @@ export default function OrbLabPage() {
     <>
       <div className="page-head">
         <div>
-          <h1>ORB Lab · per-stock optimisation</h1>
+          <h1>ORB Lab · {tab === "optimise" ? "per-stock optimisation" : "backtest my settings"}</h1>
           <p>
-            Finds the best opening-range breakout and failed-breakout reversal rules for each stock on its own, checks them with
-            walk-forward tests, then measures them on the last months that the optimiser never saw. Results are in price points and R, with no brokerage.
+            {tab === "optimise"
+              ? "Finds the best opening-range breakout and failed-breakout reversal rules for each stock on its own, checks them with walk-forward tests, then measures them on the last months that the optimiser never saw."
+              : "Run your own breakout / reversal settings on one stock over all its stored history (or a period you choose). No optimisation, no hold-out months."}
+            {" "}Results are in price points and R, with no brokerage.
           </p>
+        </div>
+        <div className="actions">
+          <div className="seg">
+            <button className={tab === "optimise" ? "on" : ""} onClick={() => setTab("optimise")}>Optimise</button>
+            <button className={tab === "manual" ? "on" : ""} onClick={() => setTab("manual")}>Backtest my settings</button>
+          </div>
         </div>
       </div>
 
-      <div className="bt">
+      <div style={tab === "manual" ? undefined : { display: "none" }}>
+        <OrbManual stocks={m.stocks} preset={preset} defaultRisk={m.settings.risk_amount} />
+      </div>
+
+      <div className="bt" style={tab === "manual" ? { display: "none" } : undefined}>
         <aside className="card bt-form">
           <h2>Optimise</h2>
           <div className="seg" style={{ marginBottom: 8 }}>
@@ -168,7 +183,7 @@ export default function OrbLabPage() {
             onDeleted={(id) => { if (id === studyId) setStudyId(null); }} />
           {studyId !== null && (
             <StudyView key={studyId} id={studyId} running={rows.find((r) => r.id === studyId)?.status === "running"} initialOpen={linkStock}
-              riskAmount={m.settings.risk_amount} onReoptimise={(s) => start([s])} canRun={!busy && !m.busy} />
+              riskAmount={m.settings.risk_amount} onReoptimise={(s) => start([s])} canRun={!busy && !m.busy} onUseSettings={loadSettings} />
           )}
         </section>
       </div>
@@ -238,8 +253,9 @@ function StudiesCard({ loaded, rows, studyId, onPick, onChanged, onDeleted }: {
 
 type SortKey = "ticker" | "ver_exp" | "opt_exp" | "wf" | "ver_pts";
 
-function StudyView({ id, running, initialOpen, riskAmount, onReoptimise, canRun }: {
+function StudyView({ id, running, initialOpen, riskAmount, onReoptimise, canRun, onUseSettings }: {
   id: number; running: boolean; initialOpen: string | null; riskAmount: number; onReoptimise: (symbol: string) => void; canRun: boolean;
+  onUseSettings: UseSettings;
 }) {
   const st = usePoll<Orb2Study>(`/api/orb2/studies/${id}`, running ? 5000 : 600000);
   const [setup, setSetup] = useState<Orb2Setup>("breakout");
@@ -356,7 +372,7 @@ function StudyView({ id, running, initialOpen, riskAmount, onReoptimise, canRun 
       </div>
       {open && (
         <StockReport key={`${id}-${open}`} studyId={id} symbol={open} riskAmount={riskAmount} initialSetup={setup}
-          onClose={() => setOpen(null)} onReoptimise={() => onReoptimise(open)} canRun={canRun} />
+          onClose={() => setOpen(null)} onReoptimise={() => onReoptimise(open)} canRun={canRun} onUseSettings={onUseSettings} />
       )}
     </>
   );
@@ -364,8 +380,9 @@ function StudyView({ id, running, initialOpen, riskAmount, onReoptimise, canRun 
 
 // ------------------------------------------------------------------ one stock: report A–F
 
-function StockReport({ studyId, symbol, riskAmount, initialSetup, onClose, onReoptimise, canRun }: {
+function StockReport({ studyId, symbol, riskAmount, initialSetup, onClose, onReoptimise, canRun, onUseSettings }: {
   studyId: number; symbol: string; riskAmount: number; initialSetup: Orb2Setup; onClose: () => void; onReoptimise: () => void; canRun: boolean;
+  onUseSettings: UseSettings;
 }) {
   const [rep, setRep] = useState<Orb2Report | null>(null);
   const [err, setErr] = useState<string | null>(null);
@@ -414,7 +431,8 @@ function StockReport({ studyId, symbol, riskAmount, initialSetup, onClose, onReo
         {!e ? <div className="muted">No result for this setup.</div> : e.status !== "ok" ? (
           <div className="muted">{e.status}{e.tested_combinations ? ` · ${int(e.tested_combinations)} combinations tested` : ""}</div>
         ) : (
-          <SetupSection setup={setup} e={e} rb={rb} rep={rep} risk={risk} studyId={studyId} symbol={symbol} />
+          <SetupSection setup={setup} e={e} rb={rb} rep={rep} risk={risk} studyId={studyId} symbol={symbol}
+            onUse={setup !== "combined" && e.config ? () => onUseSettings(symbol, setup, e.config!, `study #${studyId}`) : undefined} />
         )}
       </div>
 
@@ -452,53 +470,9 @@ function Recommendation({ rep }: { rep: Orb2Report }) {
   );
 }
 
-// metric rows for the optimisation / verification comparison
-const ROWS: [string, (m: Orb2Metrics, risk: number) => string, ((m: Orb2Metrics) => number | null | undefined)?][] = [
-  ["Trades", (m) => int(m.trades)],
-  ["Win rate", (m) => pctv(m.win_rate)],
-  ["Net points", (m) => signed(m.net_pts), (m) => m.net_pts],
-  ["Average points / trade", (m) => signed(m.avg_pts, 3), (m) => m.avg_pts],
-  ["Average win / loss (pts)", (m) => `${signed(m.avg_win_pts)} / ${signed(m.avg_loss_pts)}`],
-  ["Payoff (avg win ÷ avg loss)", (m) => num(m.payoff)],
-  ["Profit factor", (m) => pf(m.profit_factor)],
-  ["Expectancy (R / trade)", (m) => signed(m.expectancy_r, 3), (m) => m.expectancy_r],
-  ["Expectancy 90% range", (m) => (m.expectancy_r_90 && !missing(m.expectancy_r_90[0]) ? `${signed(m.expectancy_r_90[0])} … ${signed(m.expectancy_r_90[1])}` : "–")],
-  ["Net R", (m) => signed(m.net_r), (m) => m.net_r],
-  ["Max drawdown", (m) => `${num(m.max_dd_pts)} pts · ${num(m.max_dd_r)} R`],
-  ["Longest win / loss streak", (m) => `${m.max_win_streak ?? "–"} / ${m.max_loss_streak ?? "–"}`],
-  ["Target hit / stopped out", (m) => `${pctv(m.target_rate)} / ${pctv(m.stop_rate)}`],
-  ["Exits stop · target · time · close", (m) => (m.exits ? `${m.exits.stop} · ${m.exits.target} · ${m.exits.time} · ${m.exits.eod}` : "–")],
-  ["Avg favourable / adverse move", (m) => `${signed(m.avg_mfe_pts)} / ${signed(m.avg_mae_pts)}`],
-  ["Average risk (entry→stop)", (m) => (missing(m.avg_risk_pts) ? "–" : `${num(m.avg_risk_pts)} pts`)],
-  ["Top 3 trades share of profit", (m) => share(m.top3_share)],
-  ["₹ at fixed risk per trade", (m, risk) => (missing(m.net_r) ? "–" : `${signed(Number(m.net_r) * risk, 0)} ₹`), (m) => m.net_r],
-  ["Half-Kelly risk per trade", (m) => (missing(m.kelly_half_pct) ? "–" : `${num(m.kelly_half_pct)}% of capital`)],
-];
-
-function MetricsTable({ cols, risk }: { cols: { label: string; m?: Orb2Metrics; muted?: boolean }[]; risk: number }) {
-  return (
-    <div className="table-wrap">
-      <table>
-        <thead><tr><th></th>{cols.map((c) => <th key={c.label} className={`num ${c.muted ? "muted" : ""}`}>{c.label}</th>)}</tr></thead>
-        <tbody>
-          {ROWS.map(([label, f, tone]) => (
-            <tr key={label}>
-              <td>{label}</td>
-              {cols.map((c) => (
-                <td key={c.label} className={`num ${c.muted ? "muted" : ""} ${c.m && tone && c.m.trades ? toneOf(tone(c.m)) : ""}`}>
-                  {c.m && c.m.trades ? f(c.m, risk) : label === "Trades" ? "0" : "–"}
-                </td>
-              ))}
-            </tr>
-          ))}
-        </tbody>
-      </table>
-    </div>
-  );
-}
-
-function SetupSection({ setup, e, rb, rep, risk, studyId, symbol }: {
+function SetupSection({ setup, e, rb, rep, risk, studyId, symbol, onUse }: {
   setup: Orb2Setup; e: Orb2SetupReport; rb?: Orb2Robustness; rep: Orb2Report; risk: number; studyId: number; symbol: string;
+  onUse?: () => void;
 }) {
   const wf = e.walk_forward;
   const rf = e.regime_filter;
@@ -512,7 +486,10 @@ function SetupSection({ setup, e, rb, rep, risk, studyId, symbol }: {
 
   return (
     <>
-      <h3 className="sect">A · Parameters</h3>
+      <h3 className="sect">
+        A · Parameters
+        {onUse && <button className="small" style={{ marginLeft: "auto" }} onClick={onUse} title="Open these settings in “Backtest my settings” to change and re-run them">Use these settings</button>}
+      </h3>
       {setup === "combined" ? (
         <div className="sub" style={{ fontSize: 13 }}>
           The optimised breakout and reversal rules above, traded together: {e.rules}. Parts: {(e.parts || []).join(" + ")}.

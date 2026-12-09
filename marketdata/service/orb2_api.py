@@ -11,8 +11,10 @@ from datetime import date, datetime
 from flask import Blueprint, abort, jsonify, request
 
 from ..backtest import data
+from ..backtest.orb2 import manual
 from ..backtest.orb2 import optimize as op
 from ..backtest.orb2.study import StudyManager
+from ..backtest.orb2.study import clean as op_clean
 from ..backtest.runner import resolve_symbols
 from ..config import IST
 from ..db import postgres as pg
@@ -66,6 +68,45 @@ def meta():
         settings={k: v for k, v in op.SETTINGS.items() if k != "batch"},
         busy=manager.active if manager else None,
     )
+
+
+@bp.get("/manual/schema")
+def manual_schema():
+    """Every parameter of both setups for the "Backtest my settings" form."""
+    return jsonify(manual.schema())
+
+
+@bp.post("/manual")
+def manual_run():
+    """Run the user's own settings on one stock over all its stored 1-minute data (or a date range).
+    Body: {symbol, breakout?: {...}, reversal?: {...}, start?: "YYYY-MM-DD", end?: "YYYY-MM-DD", risk_amount?}."""
+    b = request.get_json(silent=True) or {}
+    symbol = b.get("symbol")
+    if not isinstance(symbol, str) or not symbol:
+        abort(400, description="pick a stock")
+    configs = {}
+    try:
+        for setup in ("breakout", "reversal"):
+            if isinstance(b.get(setup), dict):
+                configs[setup] = manual.clean(setup, b[setup])
+        if not configs:
+            raise ValueError("choose breakout, reversal or both")
+        start = date.fromisoformat(b["start"]) if b.get("start") else None
+        end = date.fromisoformat(b["end"]) if b.get("end") else None
+        if start and end and start > end:
+            raise ValueError("'From' is after 'To'")
+        risk = float(b.get("risk_amount") or op.SETTINGS["risk_amount"])
+        if not 0 < risk <= 1e9:
+            raise ValueError("risk per trade must be more than 0")
+    except ValueError as exc:
+        abort(400, description=str(exc))
+    with pg.connect() as conn:
+        if not conn.execute("SELECT 1 FROM candles WHERE symbol = %s AND resolution = '1' LIMIT 1", (symbol,)).fetchone():
+            abort(400, description="This stock has no 1-minute data. Download its history on Select stocks first.")
+    try:
+        return jsonify(op_clean(manual.run(symbol, configs, risk, start, end)))
+    except ValueError as exc:
+        abort(400, description=str(exc))
 
 
 @bp.post("/studies")

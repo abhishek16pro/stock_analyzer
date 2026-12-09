@@ -148,7 +148,11 @@ Verdicts (section E): *robust* (verification and walk-forward both positive, and
 
 Position size does not change points, R or win rate. Reports show ₹ at a fixed ₹1,000 risk per trade and a half-Kelly upper bound (capped at 2 %) as a sizing guide.
 
-Tests: `python -m unittest tests.test_orb2`.
+**Backtest my settings** (second tab in ORB Lab, `marketdata/backtest/orb2/manual.py`, `POST /api/orb2/manual`): run your own breakout / reversal values on one stock over all stored history or a date range, with no optimisation and no hold-out months. Same engine and statistics as the optimiser (an optimised configuration re-run here reproduces the study's trades exactly). **Use these settings** in an optimiser report copies that stock's chosen values into the form.
+
+Every parameter and report number in plain words: [ORB_LAB_PARAMETERS.md](ORB_LAB_PARAMETERS.md).
+
+Tests: `python -m unittest tests.test_orb2 tests.test_orb2_manual`.
 
 ## Fyers Standard plan limits (measured)
 

@@ -181,3 +181,4 @@ textarea.code { width: 100%; min-height: 180px; font: 12px/1.45 var(--mono); col
 .card h3.sect:first-child { margin-top: 4px; }
 .seg [class^="dot-"] { display: inline-block; width: 7px; height: 7px; border-radius: 50%; margin-left: 4px; vertical-align: 1px; background: var(--muted); }
 .seg .dot-ok { background: var(--ok); } .seg .dot-warn { background: var(--warn); } .seg .dot-fail { background: var(--fail); }
+.field.wide { grid-template-columns: 1fr; gap: 3px; }

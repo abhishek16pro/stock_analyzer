@@ -265,6 +265,52 @@ export interface Orb2Trades {
   equity: [string, number, number, number, Orb2Period][]; // day, points that day, cumulative points, trades, period
 }
 
+// ORB Lab "Backtest my settings" (marketdata/backtest/orb2/manual.py)
+
+export type Orb2ManualSetup = "breakout" | "reversal";
+export type Orb2ParamValue = number | string; // numbers, or "HH:MM" for time fields
+
+export interface Orb2ManualField {
+  key: string;
+  label: string;
+  help: string;
+  kind: "int" | "float" | "choice" | "time";
+  min: number | null;
+  max: number | null;
+  step: number | null;
+  options: { value: number; label: string }[] | null;
+  /** Only applies when every rule holds: {other_key: [allowed values]} or {other_key: "positive"}. */
+  show: Record<string, number[] | "positive"> | null;
+  /** A unit, or a unit that depends on another field: {sl_type: {"2": "ATR", ...}}. */
+  unit: string | Record<string, Record<string, string>> | null;
+}
+
+export type Orb2ManualSchema = Record<Orb2ManualSetup, {
+  groups: { group: string; fields: Orb2ManualField[] }[];
+  defaults: Record<string, Orb2ParamValue>;
+}>;
+
+export interface Orb2ManualTrade extends Omit<Orb2Trade, "period" | "source"> { setup: string }
+
+export interface Orb2ManualResult {
+  symbol: string;
+  data: {
+    first: string; last: string; sessions: number; tradable_sessions: number; available: [string, string];
+    median_atr_pts: number | null; avg_price: number;
+  };
+  risk_amount: number;
+  runtime_sec: number;
+  results: Partial<Record<Orb2Setup, {
+    summary: Orb2Metrics;
+    regimes: Partial<Record<Orb2Regime, Orb2Metrics>>;
+    months: { month: string; trades: number; win_rate: number | null; net_pts: number | null; net_r: number | null; profit_factor: number | null; expectancy_r: number | null }[];
+    equity: [string, number, number, number][]; // day, points that day, cumulative points, trades
+    trades: Orb2ManualTrade[];
+    rules?: [string, string][];
+    config?: Record<string, Orb2ParamValue>;
+  }>>;
+}
+
 // ------------------------------------------------------------------ fetch
 
 export async function api<T>(path: string, init: RequestInit = {}): Promise<T> {
