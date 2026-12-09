@@ -20,8 +20,10 @@ from ..db import postgres as pg
 bp = Blueprint("orb2", __name__, url_prefix="/api/orb2")
 manager: StudyManager | None = None
 
-_META_TTL = 300  # the stock list scans every 1-minute candle, so it is cached; "busy" stays live
-_meta_cache: dict = {"at": 0.0, "value": None}
+# The stock list scans every 1-minute candle, so it is cached. It is rebuilt as soon as any download writes to
+# fetch_log (UI or CLI), and at least every _META_TTL seconds otherwise (e.g. after candles were deleted).
+_META_TTL = 300
+_meta_cache: dict = {"at": 0.0, "stamp": None, "value": None}
 _meta_lock = threading.Lock()
 
 
@@ -40,19 +42,20 @@ def _mgr() -> StudyManager:
 
 
 def _stock_lists(fresh: bool = False) -> dict:
-    with _meta_lock:
-        if fresh or _meta_cache["value"] is None or time.time() - _meta_cache["at"] > _META_TTL:
-            with pg.connect() as conn:
-                stocks = data.universe(conn)
-                members = {}
-                for idx, sym in conn.execute("SELECT index_name, symbol FROM index_members ORDER BY 1, 2").fetchall():
-                    members.setdefault(idx, []).append(sym)
+    with _meta_lock, pg.connect() as conn:
+        stamp = conn.execute("SELECT max(id) FROM fetch_log").fetchone()[0]
+        if (fresh or _meta_cache["value"] is None or stamp != _meta_cache["stamp"]
+                or time.time() - _meta_cache["at"] > _META_TTL):
+            stocks = data.universe(conn)
+            members = {}
+            for idx, sym in conn.execute("SELECT index_name, symbol FROM index_members ORDER BY 1, 2").fetchall():
+                members.setdefault(idx, []).append(sym)
             have = {s["symbol"] for s in stocks}
             _meta_cache["value"] = {
                 "stocks": [{k: s[k] for k in ("symbol", "ticker", "name", "first", "last")} for s in stocks],
                 "universes": {k: [s for s in v if s in have] for k, v in members.items()},
             }
-            _meta_cache["at"] = time.time()
+            _meta_cache["at"], _meta_cache["stamp"] = time.time(), stamp
         return _meta_cache["value"]
 
 
