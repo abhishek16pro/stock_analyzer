@@ -68,8 +68,7 @@ Both servers listen on 127.0.0.1 only. The API also rejects non-localhost `Host`
 
 ## Deploying to a server
 
-Step-by-step for an Ubuntu server (Docker, systemd services, SSH tunnel or nginx + HTTPS + password): see [DEPLOY.md](DEPLOY.md).
-Unit files and the nginx config are in [deploy/](deploy/).
+Step-by-step (Python venv + npm, both kept running by PM2, UI on port 9000): see [DEPLOY.md](DEPLOY.md).
 
 ## CLI (optional)
 

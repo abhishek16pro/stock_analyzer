@@ -1,225 +1,247 @@
-# Deploying to a Linux server
+# Deploying to a server (venv + npm + PM2)
 
-The steps assume a fresh **Ubuntu 24.04** server with a user that can `sudo`.
-Every block is copy-paste. Commands marked **(laptop)** run in PowerShell on your Windows machine.
-Everything else runs on the server over SSH.
-
-## What you need
-
-| | Minimum | Better |
+| Part | Runs as | Address |
 |---|---|---|
-| Server | 4 vCPU, 8 GB RAM, 40 GB SSD | 8 vCPU, 16 GB RAM (sweeps run one process per core, up to 10) |
-| OS | Ubuntu 24.04 LTS (ships Python 3.12) | India region (e.g. Mumbai) for low latency to Fyers |
-| Software | Docker + Compose, Python 3.12, Node.js 22, nginx (only for step 9B) | |
-| Accounts | Fyers API app + TOTP secret (already in your `.env`) | A domain name (only for step 9B) |
+| Backend (Python) | `python -m marketdata serve` from `.venv` | 127.0.0.1:8000, internal only |
+| Frontend (Next.js) | `next start` | 0.0.0.0:9000, open this in the browser |
+| Postgres + Redis | Docker (`docker-compose.yml`) | 127.0.0.1:5434 / 127.0.0.1:6380 |
 
-The app itself has **no login screen**, and the Settings page can change your Fyers credentials.
-So the UI must never be open to the internet without a password. Step 9 gives you two safe options.
+The frontend forwards `/api` calls to the backend, so **port 9000 is the only one to open**.
+The app has no login screen, and its Settings page can change your Fyers keys, so open port 9000 only to your own IP.
+
+Commands are for Ubuntu. For a Windows server, see the last section.
 
 ---
 
-## 1. Prepare the server
+## 1. Install the requirements (one time only)
 
 ```bash
-sudo apt update && sudo apt -y upgrade
-sudo timedatectl set-ntp true                 # TOTP login fails if the clock drifts
-sudo timedatectl set-timezone Asia/Kolkata    # optional: log times in IST
-sudo ufw allow OpenSSH && sudo ufw --force enable
-```
-
-## 2. Install the software
-
-```bash
-# Docker (runs Postgres/TimescaleDB + Redis)
+sudo apt update
+sudo apt -y install python3.12 python3.12-venv
 curl -fsSL https://get.docker.com | sudo sh
-
-# Python 3.12 + venv, and tools
-sudo apt -y install python3.12 python3.12-venv git curl nano
-
-# Node.js 22 LTS (for the Next.js UI)
 curl -fsSL https://deb.nodesource.com/setup_22.x | sudo -E bash -
 sudo apt -y install nodejs
-
-# check
-docker --version && docker compose version && python3.12 --version && node --version
+sudo npm install -g pm2
 ```
 
-## 3. Copy the project to the server
+## 2. Copy the project to the server
 
-**(laptop)** In PowerShell, from the project folder:
+Copy the project folder and your `.env` to the server. Leave out `.venv`, `ui/node_modules`, `ui/.next`, `data` and `logs`, because they are rebuilt on the server.
 
-```powershell
-cd "C:\Users\abhik\Desktop\My Work\gng\engine"
-tar -czf ..\engine.tgz --exclude=node_modules --exclude=.next --exclude=__pycache__ --exclude=*.tsbuildinfo marketdata ui config deploy pyproject.toml docker-compose.yml README.md DEPLOY.md .env.example
-scp ..\engine.tgz .env  USER@SERVER_IP:/tmp/
-```
-
-Replace `USER@SERVER_IP` with your SSH login. The archive is about 100 KB; the venv, `node_modules`, logs and data are rebuilt on the server.
-
-## 4. Unpack into /opt/engine under its own user
+## 3. Start Postgres + Redis
 
 ```bash
-sudo useradd --system --create-home --home-dir /opt/engine --shell /bin/bash engine
-sudo tar -xzf /tmp/engine.tgz -C /opt/engine
-sudo mv /tmp/.env /opt/engine/.env
-sudo chown -R engine:engine /opt/engine
-sudo chmod 600 /opt/engine/.env
-rm /tmp/engine.tgz
-```
-
-## 5. Set a database password and start Postgres + Redis
-
-Generate a password:
-
-```bash
-openssl rand -hex 16
-```
-
-Then edit `.env`:
-
-```bash
-sudo -u engine nano /opt/engine/.env
-```
-
-Add or change these two lines, using the generated password in both places:
-
-```ini
-PG_PASSWORD=<the password>
-POSTGRES_DSN=postgresql://engine:<the password>@localhost:5434/market
-```
-
-Leave `REDIS_URL` and the `FYERS_*` lines as they are. Then start the containers:
-
-```bash
-cd /opt/engine
+cd /path/to/engine
 sudo docker compose up -d --wait
 ```
 
-Postgres and Redis listen on 127.0.0.1 only, and restart automatically after a reboot.
+The containers restart on their own after a reboot.
 
-## 6. Install the backend and the UI
+## 4. Backend setup (one time only)
 
 ```bash
-sudo -iu engine          # become the app user (home = /opt/engine)
-
+cd /path/to/engine
 python3.12 -m venv .venv
-.venv/bin/pip install -U pip
-.venv/bin/pip install -e ".[binary]"
+source .venv/bin/activate
+pip install -e ".[binary]"
+python -m marketdata init-db
+python -m marketdata login        # should report a successful Fyers login
+deactivate
+```
 
-.venv/bin/python -m marketdata init-db         # create tables
-.venv/bin/python -m marketdata login           # must print a successful Fyers login
-.venv/bin/python -m marketdata sync-symbols    # stock list for the picker
+## 5. Frontend setup (one time only)
 
-cd ui
+```bash
+cd /path/to/engine/ui
 npm ci
 npm run build
-exit                     # back to your own user
 ```
 
-## 7. Run both as services (start on boot, restart on crash)
+## 6. Start both with PM2
+
+Start the backend from the project folder, because it reads `.env` and `config/` from there:
 
 ```bash
-sudo cp /opt/engine/deploy/marketdata-api.service /opt/engine/deploy/marketdata-ui.service /etc/systemd/system/
-sudo systemctl daemon-reload
-sudo systemctl enable --now marketdata-api marketdata-ui
-systemctl status marketdata-api marketdata-ui --no-pager
+cd /path/to/engine
+pm2 start .venv/bin/python --name engine-api --interpreter none -- -m marketdata serve
 ```
 
-Both should show `active (running)`. To check that they answer:
+Then start the frontend on port 9000:
 
 ```bash
-curl -s http://127.0.0.1:8000/api/backtest/meta | head -c 200; echo
-curl -sI http://127.0.0.1:3000 | head -1
+cd /path/to/engine/ui
+pm2 start node_modules/next/dist/bin/next --name engine-ui -- start -H 0.0.0.0 -p 9000
 ```
 
-## 8. Load your stocks
+Open `http://SERVER_IP:9000`.
 
-Open the UI (step 9). In **Select stocks**, tick the NIFTY 50 and NIFTY NEXT 50 stocks and save.
-Downloading a year of 1-minute data starts straight away. The Fyers rate limit means it takes a few minutes for 100 stocks; watch it on **Logs**.
-
-**Optional: copy your laptop's database instead.** This keeps all backtest runs and sweeps; it is about 1.8 GB.
-Do it before step 6's `init-db`, on the empty database.
-
-**(laptop)**
-```powershell
-docker compose exec -T postgres pg_dump -U engine -Fc -f /tmp/market.dump market
-docker compose cp postgres:/tmp/market.dump .\market.dump
-scp .\market.dump USER@SERVER_IP:/tmp/
-```
-
-**Server**
-```bash
-cd /opt/engine
-sudo docker compose cp /tmp/market.dump postgres:/tmp/market.dump
-sudo docker compose exec -T postgres psql -U engine -d market -c "SELECT timescaledb_pre_restore();"
-sudo docker compose exec -T postgres pg_restore -U engine -d market --no-owner /tmp/market.dump
-sudo docker compose exec -T postgres psql -U engine -d market -c "SELECT timescaledb_post_restore();"
-```
-
-If `pg_restore` reports a TimescaleDB version mismatch, skip the copy and download the data fresh as above.
-
-## 9. Open the UI from your laptop
-
-### A. Private, recommended: SSH tunnel
-
-Nothing extra is opened on the server.
-
-**(laptop)**
-```powershell
-ssh -N -L 3000:127.0.0.1:3000 USER@SERVER_IP
-```
-
-Keep that window open and browse to <http://localhost:3000>.
-
-### B. Public through a domain, with a password and HTTPS
-
-First point your domain's DNS A record at the server IP. Then:
+## 7. Start on reboot (one time only)
 
 ```bash
-sudo apt -y install nginx apache2-utils certbot python3-certbot-nginx
-sudo htpasswd -c /etc/nginx/.htpasswd-engine admin          # choose a strong password
-sudo cp /opt/engine/deploy/nginx-engine.conf /etc/nginx/sites-available/engine
-sudo sed -i 's/your.domain.com/YOUR_DOMAIN/' /etc/nginx/sites-available/engine
-sudo ln -s /etc/nginx/sites-available/engine /etc/nginx/sites-enabled/
-sudo nginx -t && sudo systemctl reload nginx
-sudo ufw allow 'Nginx Full'
-sudo certbot --nginx -d YOUR_DOMAIN                         # free HTTPS certificate, auto-renews
+pm2 save
+pm2 startup
 ```
 
-Browse to `https://YOUR_DOMAIN` and log in as `admin`.
-Never open ports 3000, 8000, 5434 or 6380 in the firewall.
+`pm2 startup` prints a `sudo env PATH=...` command. Copy that command and run it.
+
+## 8. Open port 9000 to your own IP only
+
+```bash
+sudo ufw allow OpenSSH
+sudo ufw allow from YOUR_IP to any port 9000
+sudo ufw --force enable
+```
 
 ---
 
-## Day-to-day
+## Behind nginx with two subdomains
 
-| Task | Command |
+Replace `frontend.yourdomain.com` and `backend.yourdomain.com` below with your real subdomains.
+Both DNS A records must point at this server.
+
+| Subdomain | Goes to |
 |---|---|
-| Status | `systemctl status marketdata-api marketdata-ui` |
-| Live logs | `journalctl -u marketdata-api -f` (also `/opt/engine/logs/service.log`) |
-| Restart | `sudo systemctl restart marketdata-api marketdata-ui` |
-| Stop everything | `sudo systemctl stop marketdata-ui marketdata-api && cd /opt/engine && sudo docker compose stop` |
-| Database backup | `cd /opt/engine && sudo docker compose exec -T postgres pg_dump -U engine -Fc -f /tmp/market.dump market && sudo docker compose cp postgres:/tmp/market.dump ~/market-$(date +%F).dump` |
+| `frontend.yourdomain.com` | Next.js UI, 127.0.0.1:9000. Its `/api` calls reach the backend internally. |
+| `backend.yourdomain.com` | Python API, 127.0.0.1:8000, for direct API access |
 
-### Updating the code
+If you use this setup, skip step 8; nginx replaces it.
 
-1. **(laptop)** Repeat step 3, but copy only `..\engine.tgz` this time. That keeps the server's `.env` untouched.
-2. On the server:
+**1. Run the frontend on 127.0.0.1**, so nginx is the only way in:
 
 ```bash
-sudo tar -xzf /tmp/engine.tgz -C /opt/engine && sudo chown -R engine:engine /opt/engine
-sudo -iu engine bash -c 'cd /opt/engine && .venv/bin/pip install -e ".[binary]" -q && .venv/bin/python -m marketdata init-db && cd ui && npm ci && npm run build'
-sudo systemctl restart marketdata-api marketdata-ui
+pm2 delete engine-ui
+cd /path/to/engine/ui
+pm2 start node_modules/next/dist/bin/next --name engine-ui -- start -H 127.0.0.1 -p 9000
+pm2 save
 ```
+
+**2. Frontend site.** Create the file:
+
+```bash
+sudo tee /etc/nginx/sites-available/engine-frontend.conf > /dev/null <<'CONF'
+server {
+    listen 80;
+    listen [::]:80;
+    server_name frontend.yourdomain.com;
+
+    location / {
+        proxy_pass http://127.0.0.1:9000;
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_set_header Upgrade $http_upgrade;
+        proxy_set_header Connection "upgrade";
+        proxy_read_timeout 300s;
+    }
+}
+CONF
+```
+
+**3. Backend site.** Create the file:
+
+```bash
+sudo tee /etc/nginx/sites-available/engine-backend.conf > /dev/null <<'CONF'
+server {
+    listen 80;
+    listen [::]:80;
+    server_name backend.yourdomain.com;
+
+    location / {
+        proxy_pass http://127.0.0.1:8000;
+        proxy_http_version 1.1;
+        # The API only answers Host 127.0.0.1/localhost. Without this line every call returns 403.
+        proxy_set_header Host 127.0.0.1;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_read_timeout 300s;
+    }
+}
+CONF
+```
+
+**4. Enable both and reload nginx:**
+
+```bash
+sudo ln -s /etc/nginx/sites-available/engine-frontend.conf /etc/nginx/sites-enabled/
+sudo ln -s /etc/nginx/sites-available/engine-backend.conf  /etc/nginx/sites-enabled/
+sudo rm -f /etc/nginx/sites-enabled/engine.conf      # old port-8080 site, if you created it
+sudo nginx -t && sudo systemctl reload nginx
+sudo ufw allow 'Nginx Full'
+```
+
+**5. Test it:**
+
+```bash
+curl -I http://frontend.yourdomain.com
+curl http://backend.yourdomain.com/api/backtest/meta | head -c 200; echo
+```
+
+Open `http://frontend.yourdomain.com` in the browser.
+
+### Direct backend calls
+
+GET requests work as they are.
+POST and DELETE need the header `X-Requested-With: marketdata-ui`, otherwise they return 403:
+
+```bash
+curl -X POST http://backend.yourdomain.com/api/...      -H "X-Requested-With: marketdata-ui" -H "Content-Type: application/json" -d '{...}'
+```
+
+### HTTPS later (optional)
+
+This works the same way as your other sites:
+
+```bash
+sudo certbot --nginx -d frontend.yourdomain.com -d backend.yourdomain.com
+```
+
+## Everyday commands
+
+```bash
+pm2 ls                              # status
+pm2 logs engine-api                 # backend logs (Ctrl+C to exit)
+pm2 logs engine-ui                  # frontend logs
+pm2 restart engine-api engine-ui
+pm2 stop engine-api engine-ui
+```
+
+## After updating the code
+
+```bash
+# backend
+cd /path/to/engine
+.venv/bin/pip install -e ".[binary]"
+.venv/bin/python -m marketdata init-db
+pm2 restart engine-api
+
+# frontend
+cd /path/to/engine/ui
+npm ci
+npm run build
+pm2 restart engine-ui
+```
+
+## Windows server
+
+Use the same steps with these changes:
+
+- Install Python 3.12, Node.js 22 and Docker Desktop with their installers, then run `npm install -g pm2`.
+- Backend setup uses `py -3.12 -m venv .venv`, `.\.venv\Scripts\activate` and `pip install -e .` (without `[binary]`).
+- Start the backend with:
+  ```powershell
+  pm2 start .venv\Scripts\python.exe --name engine-api --interpreter none -- -m marketdata serve
+  ```
+- `pm2 startup` does not work on Windows. Run `pm2 save` once, and `pm2 resurrect` after each reboot.
 
 ## Troubleshooting
 
-| Symptom | Fix |
+| Problem | Fix |
 |---|---|
-| `login` fails with an OTP or TOTP error | Server clock is off: run `timedatectl`, which should show *System clock synchronized: yes*. Also check the `FYERS_*` values in `.env`. |
-| `docker compose up` says the port is in use | Change `PG_PORT` / `REDIS_PORT` in `.env`, and the port in `POSTGRES_DSN` / `REDIS_URL` to match. |
-| UI shows "Postgres unavailable" | `sudo docker compose ps` in `/opt/engine`. The password in `POSTGRES_DSN` must equal `PG_PASSWORD` *as it was when the database was first created*. Changing it later needs `ALTER USER engine PASSWORD '...'`. |
-| NIFTY 50 / NEXT 50 missing from the Universe list | niftyindices.com sometimes blocks cloud IPs. Use step 8's database copy, or pick the stocks with the custom picker. |
-| UI page loads but every API call gives 403 | Browse through the tunnel or nginx, not straight to port 8000. The API only answers requests that come through the UI. |
-| A sweep makes the server sluggish | Expected: it uses up to 10 cores. Use a bigger server or run sweeps outside market hours. |
-| Placing orders later | Data APIs work from any server. For order APIs, Fyers/SEBI rules need the server's **static IP** registered in the Fyers dashboard. |
+| `login` fails with an OTP error | Server clock is off: run `sudo timedatectl set-ntp true`. Also check the `FYERS_*` values in `.env`. |
+| UI shows "Postgres unavailable" | Run `sudo docker compose ps` in the project folder. The containers must be *healthy*. |
+| Port 5434 or 6380 already in use | Set `PG_PORT` / `REDIS_PORT` in `.env`, and change the port in `POSTGRES_DSN` / `REDIS_URL` to match. |
+| API calls return 403 | The backend site needs `proxy_set_header Host 127.0.0.1;`. POST/DELETE calls also need the header `X-Requested-With: marketdata-ui`. |
+| NIFTY 50 / NEXT 50 missing from the Universe list | niftyindices.com sometimes blocks cloud IPs. Choose the stocks with the custom picker instead. |
