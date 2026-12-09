@@ -1,0 +1,510 @@
+"""Per-stock optimisation for ORB v2. Every stock is optimised and reported on its own.
+
+Periods (per stock, counted back from its latest session, so they grow with more history):
+  verification  the last `verify_months` calendar months. NEVER used for any choice.
+  optimisation  everything before that, with anchored walk-forward inside it:
+                fold i trains on all optimisation days before test window i (3 windows covering the
+                second half of the optimisation period).
+
+Search, per setup (breakout / reversal), in three stages to limit the number of combinations:
+  1. entry rules with default exits        -> top K entry variants
+  2. stops x targets x trade management    -> top K
+  3. filters (distance, risk cap, entry deadline, trades per day, direction / volume)  -> best
+Each stage ranks by a robustness score (metrics.score: t-statistic of daily R, minus a drawdown
+penalty, ineligible below a minimum trade count) blended 50/50 with the mean score of its neighbours in
+the grid (same setting, one step away on one axis) so isolated lucky settings lose to stable regions.
+The same pipeline is run for every walk-forward fold (selection on that fold's training days only,
+measured on its test window) and once on the full optimisation period (the frozen configuration).
+"""
+from __future__ import annotations
+
+import itertools
+import time
+from datetime import date
+
+import numpy as np
+
+from .. import data
+from . import breakout as bo
+from . import combined, features
+from . import metrics as mt
+from . import regime as rg
+from . import reversal as rv
+from .engine import AGG
+
+SETTINGS = {
+    "verify_months": 3,
+    "wf_folds": 3,
+    "top_k": 3,
+    "batch": 400,
+    "min_trades": {"breakout": 30, "reversal": 15},
+    "risk_amount": 1000.0,                 # Rs risked per trade, for the rupee view only
+    "regime": dict(rg.DEFAULTS),
+    "regime_filter_min_trades": 8,
+}
+
+
+# ------------------------------------------------------------------ grids
+
+def _points(atr_med: float, mult: float) -> float:
+    return round(max(0.05, round(atr_med * mult / 0.05) * 0.05), 2)
+
+
+def grids(setup: str, atr_med: float) -> list[dict]:
+    """Stage axes. Each axis is a list of options; an option is a value or a dict of several params."""
+    mgmt = [{"part_r": 0.0, "be": 0, "trail_r": 0.0, "max_hold": 0},
+            {"part_r": 1.0, "be": 1, "trail_r": 0.0, "max_hold": 0},
+            {"part_r": 0.0, "be": 0, "trail_r": 1.0, "max_hold": 0},
+            {"part_r": 0.0, "be": 0, "trail_r": 0.0, "max_hold": 60}]
+    if setup == "breakout":
+        entry_opts = [{"trig": 0, "confirm": 0, "entry": 0}, {"trig": 0, "confirm": 1, "entry": 0},
+                      {"trig": 1, "confirm": 0, "entry": 0}, {"trig": 0, "confirm": 0, "entry": 1},
+                      {"trig": 1, "confirm": 0, "entry": 1}]
+        sl = [{"sl_type": 0, "sl_val": 0}, {"sl_type": 1, "sl_val": 0},
+              {"sl_type": 2, "sl_val": 0.15}, {"sl_type": 2, "sl_val": 0.25}, {"sl_type": 2, "sl_val": 0.4},
+              {"sl_type": 3, "sl_val": 0.3}, {"sl_type": 3, "sl_val": 0.6},
+              {"sl_type": 4, "sl_val": _points(atr_med, 0.2)}, {"sl_type": 4, "sl_val": _points(atr_med, 0.35)},
+              {"sl_type": 5, "sl_val": 5}, {"sl_type": 5, "sl_val": 10}, {"sl_type": 6, "sl_val": 0}]
+        return [
+            {"or_min": [5, 10, 15, 20, 30, 45, 60], "entry_rule": entry_opts, "buf": [0.0, 0.05],
+             "vol_mult": [0.0, 1.5]},
+            {"stop": sl, "tgt_r": [1.0, 1.5, 2.0, 2.5, 3.0, 0.0], "mgmt": mgmt},
+            {"max_dist": [0.0, 0.2, 0.4], "max_risk": [0.0, 0.5], "last_entry": [120, 180, 315],
+             "max_trades": [1, 2, 3], "direction": [0, 1, -1]},
+        ]
+    sl = [{"sl_type": 0, "sl_val": 0}, {"sl_type": 1, "sl_val": 0.05}, {"sl_type": 1, "sl_val": 0.15},
+          {"sl_type": 2, "sl_val": 0.15}, {"sl_type": 2, "sl_val": 0.25}, {"sl_type": 2, "sl_val": 0.4},
+          {"sl_type": 3, "sl_val": 0.3}, {"sl_type": 4, "sl_val": _points(atr_med, 0.2)},
+          {"sl_type": 4, "sl_val": _points(atr_med, 0.35)}, {"sl_type": 5, "sl_val": 5}, {"sl_type": 5, "sl_val": 10}]
+    tgt = [{"tgt_type": 0, "tgt_r": 1.0}, {"tgt_type": 0, "tgt_r": 1.5}, {"tgt_type": 0, "tgt_r": 2.0},
+           {"tgt_type": 0, "tgt_r": 2.5}, {"tgt_type": 0, "tgt_r": 3.0}, {"tgt_type": 1, "tgt_r": 2.0},
+           {"tgt_type": 2, "tgt_r": 2.0}]
+    return [
+        {"or_min": [5, 10, 15, 30, 60], "trig": [0, 1], "min_move": [0.0, 0.15], "rt_tol": [0.05, 0.15],
+         "window": [30, 90], "min_retests": [1, 2], "reject": [0, 1, 2], "confirm": [0, 1]},
+        {"stop": sl, "target": tgt, "mgmt": mgmt},
+        {"vol_mult": [0.0, 1.5], "fail_buf": [0.0, 0.05], "max_risk": [0.0, 0.5], "last_entry": [180, 255, 315],
+         "max_trades": [1, 2, 3]},
+    ]
+
+
+def expand(bases: list[dict], axes: dict, valid) -> tuple[list[dict], list[tuple]]:
+    names = list(axes)
+    combos, coords = [], []
+    for bi, base in enumerate(bases):
+        for idx in itertools.product(*[range(len(axes[n])) for n in names]):
+            c = dict(base)
+            for n, i in zip(names, idx):
+                opt = axes[n][i]
+                c.update(opt if isinstance(opt, dict) else {n: opt})
+            if valid(c):
+                combos.append(c)
+                coords.append((bi, *idx))
+    return combos, coords
+
+
+def neighbour_lists(coords: list[tuple]) -> list[list[int]]:
+    where = {c: i for i, c in enumerate(coords)}
+    out = []
+    for c in coords:
+        nb = []
+        for ax in range(1, len(c)):
+            for d in (-1, 1):
+                k = list(c)
+                k[ax] += d
+                j = where.get(tuple(k))
+                if j is not None:
+                    nb.append(j)
+        out.append(nb)
+    return out
+
+
+def stable_score(raw: np.ndarray, nbs: list[list[int]]) -> np.ndarray:
+    capped = np.where(np.isfinite(raw), raw, -1.0)          # ineligible neighbours count as a penalty
+    nb_mean = np.array([capped[n].mean() if n else 0.0 for n in nbs])
+    return np.where(np.isfinite(raw), 0.5 * raw + 0.5 * nb_mean, -np.inf)
+
+
+# ------------------------------------------------------------------ simulation helpers
+
+SETUPS = {"breakout": bo, "reversal": rv}
+
+
+def run_aggs(setup: str, b, f, combos: list[dict], batch: int) -> np.ndarray:
+    mod = SETUPS[setup]
+    out = np.zeros((len(AGG), len(combos), len(b.days)))
+    for i in range(0, len(combos), batch):
+        book = mod.simulate(b, f, combos[i:i + batch])
+        out[:, i:i + batch] = book.agg
+    return out
+
+
+def run_trades(setup: str, b, f, combo: dict, regime_kw: dict) -> dict:
+    book = SETUPS[setup].simulate(b, f, [combo], record=True, regime_kw=regime_kw)
+    t = book.trade_table()
+    if t:
+        t["date"] = b.days[t["day"]]
+    return t
+
+
+# ------------------------------------------------------------------ periods
+
+def periods(b, verify_months: int, folds: int):
+    last = data.ordinal_to_date(int(b.days[-1]))
+    y, m = divmod(last.year * 12 + last.month - 1 - verify_months, 12)
+    vstart = date(y, m + 1, min(last.day, 28))
+    v_ord = data.date_to_ordinal(vstart)
+    opt = b.days < v_ord
+    ver = b.days >= v_ord
+    opt_idx = np.nonzero(opt)[0]
+    n = len(opt_idx)
+    fold_masks = []
+    edges = [n // 2 + (n - n // 2) * i // folds for i in range(folds + 1)]
+    for i in range(folds):
+        tr = np.zeros(len(b.days), bool)
+        te = np.zeros(len(b.days), bool)
+        tr[opt_idx[:edges[i]]] = True
+        te[opt_idx[edges[i]:edges[i + 1]]] = True
+        fold_masks.append((tr, te))
+    return opt, ver, fold_masks, vstart
+
+
+# ------------------------------------------------------------------ pipeline
+
+def optimise_setup(setup: str, b, f, opt, fold_masks, s: dict, atr_med: float, log) -> dict:
+    mod = SETUPS[setup]
+    stages = grids(setup, atr_med)
+    min_full = s["min_trades"][setup]
+    opt_days = opt.sum()
+    windows = [("final", opt)] + [(f"fold{i + 1}", tr) for i, (tr, _) in enumerate(fold_masks)]
+    min_tr = {name: max(8, int(round(min_full * m.sum() / max(opt_days, 1)))) for name, m in windows}
+
+    bases = [mod.default_combo()]
+    allowed = {name: None for name, _ in windows}         # None = every combination of the stage
+    tested = 0
+    stage_tables = []
+    done_stages, last_combos, last_picks = 0, [], {}
+    records: list[dict] = []          # every tested combination (final window stats), for reproducibility
+    for si, axes in enumerate(stages):
+        if not bases:
+            break
+        combos, coords = expand(bases, axes, mod.valid)
+        t0 = time.time()
+        agg = run_aggs(setup, b, f, combos, s["batch"])
+        tested += len(combos)
+        nbs = neighbour_lists(coords)
+        base_of = np.array([c[0] for c in coords])
+        k = 1 if si == len(stages) - 1 else s["top_k"]
+        picks = {}
+        for name, mask in windows:
+            raw, _ = mt.score(agg, mask, min_tr[name])
+            sc = stable_score(raw, nbs)
+            if allowed[name] is not None:
+                sc = np.where(np.isin(base_of, allowed[name]), sc, -np.inf)
+            order = [int(i) for i in np.argsort(-sc) if np.isfinite(sc[i])][:k]
+            picks[name] = order
+            if name == "final":
+                st = mt.window_stats(agg, mask)
+                records.append({"stage": si + 1, "params": [_public(c) for c in combos],
+                                "trades": st["n"].astype(int).tolist(), "pf": np.round(st["pf"], 3).tolist(),
+                                "exp_r": np.round(st["exp_r"], 4).tolist(), "net_pts": np.round(st["pts"], 2).tolist(),
+                                "score": [round(float(x), 4) if np.isfinite(x) else None for x in sc]})
+                stage_tables.append({
+                    "stage": si + 1, "combinations": len(combos),
+                    "top": [{"config": _public(combos[i]), "score": round(float(sc[i]), 3),
+                             "trades": int(st["n"][i]), "pf": round(float(st["pf"][i]), 2),
+                             "exp_r": round(float(st["exp_r"][i]), 3), "net_pts": round(float(st["pts"][i]), 2)}
+                            for i in [int(j) for j in np.argsort(-sc)[:10] if np.isfinite(sc[j])]],
+                })
+        log(f"{setup} stage {si + 1}: {len(combos)} combinations in {time.time() - t0:.1f}s")
+        union = sorted({i for p in picks.values() for i in p})
+        remap = {old: new for new, old in enumerate(union)}
+        bases = [combos[i] for i in union]
+        allowed = {name: [remap[i] for i in p] for name, p in picks.items()}
+        done_stages, last_combos, last_picks = si + 1, combos, picks
+    if done_stages == len(stages):
+        final = {name: (last_combos[p[0]] if p else None) for name, p in last_picks.items()}
+    else:
+        final = {name: None for name, _ in windows}
+    return {"final": final, "tested": tested, "stages": stage_tables, "records": records}
+
+
+def _public(c: dict) -> dict:
+    return {k: (int(v) if float(v).is_integer() else round(float(v), 4)) for k, v in c.items()}
+
+
+# ------------------------------------------------------------------ readable configuration
+
+def describe(setup: str, c: dict | None, atr_med: float) -> list[list[str]]:
+    if not c:
+        return []
+    t = lambda i: data.index_time(int(i))
+    trig = "candle close beyond the level" if c["trig"] == 0 else "price trades beyond the level (wick)"
+    buf = f" + {c['buf']} ATR buffer" if c.get("buf") else ""
+    vol = f"bar volume >= {c['vol_mult']} x opening-range average" if c.get("vol_mult") else "none"
+
+    def stop_text(names):
+        st, v = int(c["sl_type"]), c["sl_val"]
+        base = names[st]
+        if st in (2,) or (setup == "reversal" and st == 1):
+            return f"{base}: {v} x ATR (~{v * atr_med:.2f} pts today)"
+        if st == 3:
+            return f"{base}: {v}%"
+        if st == 4:
+            return f"{base}: {v} pts"
+        if st == 5:
+            return f"{base}: last {int(v)} bars"
+        return base
+    mg = []
+    if c.get("part_r"):
+        mg.append(f"book {int(c['part_frac'] * 100)}% at {c['part_r']}R" + (", stop to break-even" if c.get("be") else ""))
+    if c.get("trail_r"):
+        mg.append(f"trail {c['trail_r']}R behind the best price after +{c['trail_after']}R")
+    if c.get("max_hold"):
+        mg.append(f"exit after {int(c['max_hold'])} min")
+    rows = [["Opening range duration", f"{int(c['or_min'])} min (09:15-{t(c['or_min'])})"],
+            ["Breakout confirmation", trig + buf + (f", then {int(c['confirm'])} more close(s) beyond" if c.get("confirm") else "")],
+            ["Volume filter", vol]]
+    if setup == "breakout":
+        entry = "immediately on the breakout" if c["entry"] == 0 else \
+            f"after a pullback to within {c['pb_tol']} ATR of the level (max {int(c['pb_window'])} min), on the close back beyond it"
+        if c.get("max_dist"):
+            entry += f"; skip if more than {c['max_dist']} ATR beyond the level"
+        tgt = f"{c['tgt_r']}R" if c["tgt_r"] else "none (held to stop / trail / time / 15:15)"
+        dirn = {0: "long and short", 1: "long only", -1: "short only"}[int(c["direction"])]
+        rows += [["Entry condition", entry], ["Direction", dirn],
+                 ["Stop-loss method", stop_text(bo.SL_NAMES)],
+                 ["Target", tgt], ["Trade management", "; ".join(mg) or "none"],
+                 ["Retest condition", "pullback entry (see entry)" if c["entry"] == 1 else "not used"],
+                 ["Reversal confirmation", "n/a (continuation setup)"]]
+    else:
+        tgt = {0: f"{c['tgt_r']}R", 1: "opposite side of the opening range", 2: "none"}[int(c["tgt_type"])]
+        rows += [["Retest condition",
+                  f"extension >= {c['min_move']} ATR, then {int(c['min_retests'])} retest(s) within {c['rt_tol']} ATR "
+                  f"of the level, all within {int(c['window'])} min of the breakout"],
+                 ["Reversal confirmation",
+                  {0: "close back inside the range", 1: "close back inside with a rejection candle",
+                   2: "close back inside with a strong rejection candle (bottom/top third)"}[int(c["reject"])]
+                  + (f" by {c['fail_buf']} ATR" if c.get("fail_buf") else "")
+                  + (", then a follow-through close" if c.get("confirm") else "")],
+                 ["Entry condition", "against the breakout at the close of the " + ("confirmation" if c.get("confirm") else "failure") + " bar"],
+                 ["Stop-loss method", stop_text(rv.SL_NAMES)],
+                 ["Target", tgt], ["Trade management", "; ".join(mg) or "none"]]
+    if c.get("max_risk"):
+        rows.append(["Maximum risk", f"skip trades risking more than {c['max_risk']} ATR"])
+    rows += [["Entry window", f"until {t(c['last_entry'])}, max {int(c['max_trades'])} trade(s)/day; square-off 15:15"]]
+    return rows
+
+
+# ------------------------------------------------------------------ one stock
+
+def optimise_stock(symbol: str, settings: dict | None = None, log=None) -> tuple[dict, dict]:
+    """Full study for one stock. Returns (report, trades by name for storage)."""
+    s = {**SETTINGS, **(settings or {})}
+    log = log or (lambda msg: None)
+    t_start = time.time()
+    b = data.load(symbol)
+    if len(b.days) < 60:
+        return {"symbol": symbol, "status": "error", "error": f"only {len(b.days)} sessions of 1-minute data"}, {}
+    f = features.compute(b)
+    opt, ver, fold_masks, vstart = periods(b, s["verify_months"], s["wf_folds"])
+    atr_med = float(np.nanmedian(f.atr[opt & f.valid_day]))
+    rk = s["regime"]
+    report = {
+        "symbol": symbol, "status": "done",
+        "data": {"first": str(data.ordinal_to_date(b.days[0])), "last": str(data.ordinal_to_date(b.days[-1])),
+                 "sessions": int(len(b.days)), "verify_start": str(vstart),
+                 "optimisation_sessions": int(opt.sum()), "verification_sessions": int(ver.sum()),
+                 "folds": [{"train_end": str(data.ordinal_to_date(b.days[np.nonzero(tr)[0][-1]])),
+                            "test": [str(data.ordinal_to_date(b.days[np.nonzero(te)[0][0]])),
+                                     str(data.ordinal_to_date(b.days[np.nonzero(te)[0][-1]]))]}
+                           for tr, te in fold_masks if te.any()],
+                 "median_atr_pts": round(atr_med, 2), "avg_price": round(b.avg_price, 2)},
+        "settings": {k: v for k, v in s.items() if k != "batch"},
+        "setups": {},
+    }
+    store: dict[str, dict] = {"_records": {}}
+    for setup in ("breakout", "reversal"):
+        res = optimise_setup(setup, b, f, opt, fold_masks, s, atr_med, log)
+        store["_records"][setup] = {"walk_forward_picks": {k: (_public(v) if v else None) for k, v in res["final"].items()},
+                                    "stages": res["records"]}
+        cfg = res["final"]["final"]
+        entry = {"tested_combinations": res["tested"], "stages": res["stages"], "config": _public(cfg) if cfg else None,
+                 "parameters": describe(setup, cfg, atr_med)}
+        if not cfg:
+            entry["status"] = "no configuration met the minimum trade count"
+            report["setups"][setup] = entry
+            continue
+        tr = run_trades(setup, b, f, cfg, rk)
+        store[setup] = tr
+        entry.update(_period_block(tr, opt, ver, s))
+        # walk-forward: each fold's own pick measured on its test window
+        wf_parts, wf_folds = [], []
+        for i, (trn, te) in enumerate(fold_masks):
+            fc = res["final"].get(f"fold{i + 1}")
+            if not fc or not te.any():
+                wf_folds.append({"fold": i + 1, "trades": 0})
+                continue
+            ft = run_trades(setup, b, f, fc, rk)
+            m = te[ft["day"]] if ft else None
+            if ft and m.any():
+                wf_parts.append({k: v[m] for k, v in ft.items()})
+            wf_folds.append({"fold": i + 1, "same_as_final": fc == cfg, **mt.summary(ft, m)})
+        wf_all = {k: np.concatenate([p[k] for p in wf_parts]) for k in wf_parts[0]} if wf_parts else {}
+        entry["walk_forward"] = {"combined_test_windows": mt.summary(wf_all), "folds": wf_folds}
+        entry["regime_filter"] = _regime_filter(tr, opt, ver, s) if tr else {}
+        entry["status"] = "ok"
+        report["setups"][setup] = entry
+
+    # combined
+    if store.get("breakout") or store.get("reversal"):
+        comb = combined.merge({k: store[k] for k in ("breakout", "reversal") if store.get(k)})
+        store["combined"] = comb
+        if comb:
+            mo, mv = opt[comb["day"]], ver[comb["day"]]
+            report["setups"]["combined"] = {
+                "status": "ok", "parts": [k for k in ("breakout", "reversal") if store.get(k)],
+                "rules": "one position at a time; breakout has priority on the same bar; signals while the other "
+                         "setup's position is open are skipped",
+                **_period_block(comb, opt, ver, s),
+                "by_setup": {name: {"optimisation": mt.summary(comb, mo & (comb["setup"] == name)),
+                                    "verification": mt.summary(comb, mv & (comb["setup"] == name))}
+                             for name in ("breakout", "reversal")}}
+    report["baseline"] = _baseline(b, opt, ver, s)
+    report["robustness"] = _robustness(report)
+    report["recommendation"] = _recommend(report)
+    report["runtime_sec"] = round(time.time() - t_start, 1)
+    return report, store
+
+
+def _period_block(t: dict, opt, ver, s) -> dict:
+    if not t:
+        return {"optimisation": {"trades": 0}, "verification": {"trades": 0}}
+    mo, mv = opt[t["day"]], ver[t["day"]]
+    ra = s["risk_amount"]
+    return {"optimisation": mt.summary(t, mo, ra), "verification": mt.summary(t, mv, ra),
+            "regimes": {"optimisation": mt.by_regime(t, mo), "verification": mt.by_regime(t, mv)}}
+
+
+def _regime_filter(t: dict, opt, ver, s) -> dict:
+    mo, mv = opt[t["day"]], ver[t["day"]]
+    allowed = []
+    for code, name in enumerate(rg.REGIMES):
+        m = mo & (t["regime"] == code)
+        if m.sum() >= s["regime_filter_min_trades"] and t["r"][m].mean() > 0:
+            allowed.append(code)
+    keep = np.isin(t["regime"], allowed)
+    return {"allowed": [rg.REGIMES[c] for c in allowed],
+            "rule": f"trade only in regimes with positive expectancy and >= {s['regime_filter_min_trades']} "
+                    "trades in the optimisation period",
+            "optimisation": mt.summary(t, mo & keep, s["risk_amount"]),
+            "verification": mt.summary(t, mv & keep, s["risk_amount"])}
+
+
+# ------------------------------------------------------------------ baseline (ORB v1, unchanged)
+
+def _baseline(b, opt, ver, s) -> dict:
+    from .. import orb as v1
+    out = {}
+    variants = {"v1_defaults": {}, "v1_nifty50_best": dict(
+        or_minutes=60, breakout_on="wick", entry_mode="breakout", gap_filter="against", min_gap_pct=0.5,
+        min_rel_volume=2.5, sl_type="range", target_type="rr", target_value=2.0, reversal=True)}
+    for name, p in variants.items():
+        tr = v1.simulate(b, v1.ORBParams.from_dict(p))
+        if not len(tr["day"]):
+            out[name] = {"params": p, "optimisation": {"trades": 0}, "verification": {"trades": 0}}
+            continue
+        di = np.searchsorted(b.days, tr["day"])
+        risk = np.abs(tr["entry"] - tr["stop"])
+        pts = (tr["exit"] - tr["entry"]) * tr["side"]
+        # v1 reasons: target, stop, reversal, eod  ->  v2: stop, target, time, eod (a reversal exit is a stop-type loss exit)
+        reason = np.select([tr["reason"] == 0, tr["reason"] == 3], [1, 3], 0)
+        t = {"pts": pts, "r": np.where(risk > 0, pts / np.where(risk > 0, risk, 1), 0.0), "reason": reason,
+             "mfe": np.full(len(pts), np.nan), "mae": np.full(len(pts), np.nan), "risk": risk, "day": di}
+        out[name] = {"params": p, "optimisation": mt.summary(t, opt[di]), "verification": mt.summary(t, ver[di])}
+    out["note"] = ("ORB v1 exactly as before (marketdata/backtest/orb.py), measured in points with no costs. "
+                   "Its exits are reported as stop (stop or stop-and-reverse), target and EOD.")
+    return out
+
+
+# ------------------------------------------------------------------ assessment
+
+def _ok(m: dict, min_n: int) -> bool:
+    return m.get("trades", 0) >= min_n and m.get("expectancy_r", 0) > 0 and m.get("profit_factor", 0) > 1
+
+
+def _robustness(rep: dict) -> dict:
+    out = {}
+    for name in ("breakout", "reversal", "combined"):
+        e = rep["setups"].get(name)
+        if not e or e.get("status") != "ok":
+            out[name] = {"verdict": "not available"}
+            continue
+        o, v = e["optimisation"], e["verification"]
+        wf = e.get("walk_forward", {}).get("combined_test_windows", {"trades": 0})
+        r = {
+            "profitable_in_verification": _ok(v, 5),
+            "walk_forward_positive": _ok(wf, 5) if name != "combined" else None,
+            "expectancy_r": [o.get("expectancy_r"), v.get("expectancy_r")],
+            "win_rate": [o.get("win_rate"), v.get("win_rate")],
+            "profit_factor": [o.get("profit_factor"), v.get("profit_factor")],
+            "dd_r_per_trade": [_per(o, "max_dd_r"), _per(v, "max_dd_r")],
+            "verification_trades": v.get("trades", 0),
+        }
+        ve, oe = v.get("expectancy_r") or 0, o.get("expectancy_r") or 0
+        r["expectancy_retained"] = round(ve / oe, 2) if oe > 0 else None
+        lo = (v.get("expectancy_r_90") or [None])[0]
+        r["verification_range_above_zero"] = bool(lo is not None and lo == lo and lo > 0)
+        regs = e.get("regimes", {}).get("optimisation", {})
+        tot = sum(max(0.0, x.get("net_r", 0) or 0) for x in regs.values()) or 0
+        if tot > 0:
+            best = max(regs, key=lambda k: regs[k].get("net_r", 0) or 0)
+            r["regime_dependence"] = {"best_regime": best,
+                                      "share_of_profit": round((regs[best].get("net_r", 0) or 0) / tot, 2)}
+        if name != "combined":
+            rf = e.get("regime_filter", {})
+            r["regime_filter_helps"] = (rf.get("verification", {}).get("expectancy_r", -9) or -9) > ve \
+                if rf.get("allowed") else None
+        ver_ok, wf_ok = r["profitable_in_verification"], r["walk_forward_positive"]
+        if not _ok(o, 10):
+            verdict = "no edge"
+        elif v.get("trades", 0) < 10:
+            verdict = "inconclusive (too few verification trades)"
+        elif ver_ok and wf_ok in (True, None):
+            verdict = "robust" if r["verification_range_above_zero"] else "promising (positive, wide uncertainty)"
+        elif ver_ok or wf_ok:
+            verdict = "mixed (" + ("verification positive, walk-forward not" if ver_ok
+                                   else "walk-forward positive, verification not") + ")"
+        else:
+            verdict = "deteriorated (worked in optimisation only)"
+        r["verdict"] = verdict
+        out[name] = r
+    return out
+
+
+def _per(m: dict, k: str):
+    n = m.get("trades", 0)
+    return round(m.get(k, 0) / n, 3) if n else None
+
+
+def _recommend(rep: dict) -> dict:
+    rb = rep["robustness"]
+    good = [k for k in ("breakout", "reversal") if rb.get(k, {}).get("verdict", "").startswith(("robust", "promising"))]
+    suit = {0: "not suitable for ORB trading on current evidence", 1: f"{good[0]} trading" if good else "",
+            2: "both breakout and reversal trading"}[len(good)]
+    best_overall = None
+    cands = [k for k in ("breakout", "reversal", "combined") if rep["setups"].get(k, {}).get("status") == "ok"]
+    if cands:
+        best_overall = max(cands, key=lambda k: (rep["setups"][k]["verification"].get("expectancy_r") or -9)
+                           if rb[k]["verdict"] not in ("no edge", "not available") else -99)
+    rec = {"suitability": suit, "robust_setups": good, "best_overall": best_overall}
+    for k in ("breakout", "reversal"):
+        e = rep["setups"].get(k, {})
+        if e.get("status") == "ok":
+            regs = e["regimes"]["optimisation"]
+            rec[f"best_regime_{k}"] = max(regs, key=lambda r: regs[r].get("expectancy_r", -9)
+                                          if regs[r].get("trades", 0) >= 8 else -9)
+            rec[f"stop_{k}"] = next((v for p, v in e["parameters"] if p == "Stop-loss method"), None)
+            rec[f"target_{k}"] = next((v for p, v in e["parameters"] if p == "Target"), None)
+            rec[f"management_{k}"] = next((v for p, v in e["parameters"] if p == "Trade management"), None)
+    return rec

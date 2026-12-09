@@ -8,7 +8,7 @@ import { hms, int } from "@/lib/format";
 const NAV = [
   { href: "/", label: "Dashboard" },
   { href: "/instruments", label: "Select stocks" },
-  { href: "/backtest", label: "Backtest" },
+  { href: "/orb-lab", label: "ORB Lab" },
   { href: "/verify", label: "Verify" },
   { href: "/logs", label: "Logs" },
   { href: "/settings", label: "Settings" },

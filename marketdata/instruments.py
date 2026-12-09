@@ -105,23 +105,9 @@ def sync(exchange: str = "NSE") -> dict:
         delisted = cur.rowcount
         cur.execute("SELECT category, count(*) FROM instruments WHERE listed GROUP BY 1")
         counts = dict(cur.fetchall())
-        _adopt_existing_series(cur)
         conn.commit()
     log.info("Symbol master synced: %d instruments (%s), %d marked unlisted", len(rows), counts, delisted)
     return {"instruments": len(rows), "by_category": counts, "unlisted": delisted}
-
-
-def _adopt_existing_series(cur) -> None:
-    """First run only: symbols that already have candles become subscriptions, so nothing is orphaned."""
-    cur.execute("SELECT count(*) FROM subscriptions")
-    if cur.fetchone()[0]:
-        return
-    cur.execute("""
-        INSERT INTO subscriptions (symbol, backfill_status, backfilled_at)
-        SELECT DISTINCT c.symbol, 'pending', now() FROM candles c JOIN instruments i USING (symbol)
-        ON CONFLICT DO NOTHING""")
-    if cur.rowcount:
-        log.info("Adopted %d symbols that already had stored candles as subscriptions", cur.rowcount)
 
 
 def summary(conn) -> dict:
@@ -160,13 +146,17 @@ def search(conn, q: str = "", categories: list[str] | None = None, subscribed: s
     order_q = q.strip().upper() if q else ""
     rows = conn.execute(f"""
         SELECT i.symbol, i.ticker, i.name, i.series, i.category, i.isin, i.lot_size,
-               COALESCE(s.active, FALSE), s.backfill_status
+               COALESCE(s.active, FALSE), s.backfill_status, s.backfilled_at
           FROM instruments i LEFT JOIN subscriptions s USING (symbol)
          WHERE {clause}
          ORDER BY (i.ticker = %s) DESC, (i.ticker LIKE %s) DESC, i.ticker
          LIMIT %s OFFSET %s""", [*params, order_q, f"{order_q}%", limit, offset]).fetchall()
-    keys = ("symbol", "ticker", "name", "series", "category", "isin", "lot_size", "subscribed", "backfill_status")
-    return total, [dict(zip(keys, r)) for r in rows]
+    keys = ("symbol", "ticker", "name", "series", "category", "isin", "lot_size", "subscribed", "backfill_status",
+            "backfilled_at")
+    out = [dict(zip(keys, r)) for r in rows]
+    for r in out:
+        r["backfilled_at"] = r["backfilled_at"].isoformat(timespec="seconds") if r["backfilled_at"] else None
+    return total, out
 
 
 def matching_symbols(conn, q: str = "", categories: list[str] | None = None, cap: int = 5000) -> list[dict]:

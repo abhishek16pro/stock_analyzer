@@ -18,7 +18,7 @@ from .. import subscriptions as subs
 from ..auth import token_info
 from ..config import IST, LOG_DIR, POSTGRES_DSN, REDIS_URL, REPORT_DIR
 from ..db import postgres as pg
-from . import backtest_api, envfile
+from . import envfile, orb2_api
 from .engine import Engine
 
 log = logging.getLogger(__name__)
@@ -28,7 +28,7 @@ UI_HEADER_VALUE = "marketdata-ui"
 _SYMBOL_RE = re.compile(r"^[A-Z]+:[A-Za-z0-9&_\-.]+$")
 
 app = Flask(__name__)
-app.register_blueprint(backtest_api.bp)
+app.register_blueprint(orb2_api.bp)
 engine: Engine | None = None
 _cache: dict[str, tuple[float, object]] = {}
 _cache_lock = threading.Lock()
@@ -205,7 +205,10 @@ def subscriptions_change():
 def subscriptions_backfill():
     b = _body()
     symbols = _symbols(b["symbols"]) if b.get("symbols") else None
-    n = engine.request_backfill(symbols, bool(b.get("full")))
+    scope = b.get("scope") or "all"
+    if scope not in subs.BACKFILL_SCOPES:
+        abort(400, description=f"scope must be one of {subs.BACKFILL_SCOPES}")
+    n = engine.request_backfill(symbols, bool(b.get("full")), scope)
     _invalidate("subs")
     return jsonify(queued=n)
 
@@ -325,15 +328,15 @@ def serve(host: str = "127.0.0.1", port: int = 8000) -> None:
     global engine
     from waitress import serve as waitress_serve
 
-    from ..backtest.runner import BacktestManager
+    from ..backtest.orb2.study import StudyManager
 
     engine = Engine()
     engine.start()
-    BacktestManager.recover()
-    backtest_api.manager = BacktestManager()
+    StudyManager.recover()
+    orb2_api.manager = StudyManager()
     log.info("API listening on http://%s:%d (UI: http://localhost:3000)", host, port)
     try:
         waitress_serve(app, host=host, port=port, threads=8, ident="marketdata")
     finally:
-        backtest_api.manager.shutdown()
+        orb2_api.manager.shutdown()
         engine.shutdown()

@@ -9,8 +9,15 @@ def active_symbols(conn) -> list[str]:
         "SELECT symbol FROM subscriptions WHERE active ORDER BY symbol").fetchall()]
 
 
+def downloaded_symbols(conn) -> list[str]:
+    """Active subscriptions whose history has been downloaded at least once."""
+    return [r[0] for r in conn.execute(
+        "SELECT symbol FROM subscriptions WHERE active AND backfilled_at IS NOT NULL ORDER BY symbol").fetchall()]
+
+
 def add(conn, symbols: list[str]) -> dict:
-    """Subscribe symbols: (re)activate and queue a backfill. Unknown symbols are rejected."""
+    """Subscribe symbols (realtime + listed on the dashboard). History is NOT downloaded here:
+    the user starts that with the Download button. Unknown symbols are rejected."""
     symbols = sorted(set(symbols))
     known = {r[0] for r in conn.execute(
         "SELECT symbol FROM instruments WHERE symbol = ANY(%s)", (symbols,)).fetchall()}
@@ -19,11 +26,12 @@ def add(conn, symbols: list[str]) -> dict:
     if valid:
         conn.execute("""
             INSERT INTO subscriptions (symbol, active, backfill_status)
-            SELECT unnest(%s::text[]), TRUE, 'pending'
+            SELECT unnest(%s::text[]), TRUE, 'none'
             ON CONFLICT (symbol) DO UPDATE SET
                 active = TRUE, updated_at = now(),
-                backfill_status = CASE WHEN subscriptions.active AND subscriptions.backfill_status IN ('running', 'done')
-                                       THEN subscriptions.backfill_status ELSE 'pending' END
+                backfill_status = CASE WHEN subscriptions.active THEN subscriptions.backfill_status
+                                       WHEN subscriptions.backfilled_at IS NOT NULL THEN 'done'
+                                       ELSE 'none' END
         """, (valid,))
     conn.commit()
     return {"added": valid, "unknown": unknown}
@@ -38,11 +46,22 @@ def remove(conn, symbols: list[str]) -> int:
     return cur.rowcount
 
 
-def queue_backfill(conn, symbols: list[str] | None = None, full: bool = False) -> int:
-    """Mark subscriptions for (re)backfill. None = all active."""
+BACKFILL_SCOPES = ("all", "downloaded", "missing")
+
+
+def queue_backfill(conn, symbols: list[str] | None = None, full: bool = False, scope: str = "all") -> int:
+    """Mark active subscriptions for (re)download. symbols=None means all active ones.
+    scope: 'downloaded' = only stocks downloaded before (incremental top-up),
+           'missing'    = only stocks never downloaded."""
+    if scope not in BACKFILL_SCOPES:
+        raise ValueError(f"scope must be one of {BACKFILL_SCOPES}")
     sql = ("UPDATE subscriptions SET backfill_status = 'pending', backfill_full = %s, updated_at = now()"
            " WHERE active AND backfill_status <> 'running'")
     params: list = [full]
+    if scope == "downloaded":
+        sql += " AND backfilled_at IS NOT NULL"
+    elif scope == "missing":
+        sql += " AND backfilled_at IS NULL AND backfill_status <> 'pending'"
     if symbols is not None:
         sql += " AND symbol = ANY(%s)"
         params.append(list(set(symbols)))
@@ -79,9 +98,9 @@ def reset_running(conn) -> None:
 def queue_counts(conn) -> dict:
     rows = conn.execute(
         "SELECT backfill_status, count(*) FROM subscriptions WHERE active GROUP BY 1").fetchall()
-    out = {"pending": 0, "running": 0, "done": 0, "error": 0}
+    out = {"none": 0, "pending": 0, "running": 0, "done": 0, "error": 0}
     out.update(dict(rows))
-    out["active"] = sum(out[k] for k in ("pending", "running", "done", "error"))
+    out["active"] = sum(out[k] for k in ("none", "pending", "running", "done", "error"))
     return out
 
 

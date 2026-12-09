@@ -10,6 +10,7 @@
   serve      always-on collector service + JSON API for the Next.js UI (port 8000)
   backtest   run one ORB backtest on a universe (default NIFTY 50)
   sweep      optimise ORB parameters over a grid, in-sample / out-of-sample
+  orb2       ORB v2 study: optimise every stock separately (walk-forward + last-3-month verification)
 
 The stocks to collect are the active rows of the `subscriptions` table (chosen in the UI).
 --symbols overrides that for one-off CLI runs.
@@ -212,6 +213,38 @@ def cmd_sweep(args) -> int:
     return 0
 
 
+def cmd_orb2(args) -> int:
+    from .backtest.orb2.study import StudyManager
+    from .backtest.runner import resolve_symbols
+    with pg_connect() as conn:
+        syms = resolve_symbols(conn, args.symbols.split(",") if args.symbols else None,
+                               None if args.symbols else args.universe)
+    settings = {"verify_months": args.verify_months}
+
+    def echo(sym, rep):
+        if rep.get("status") != "done":
+            print(f"{sym:24s} ERROR {rep.get('error')}")
+            return
+        rb = rep["robustness"]
+        parts = []
+        for k in ("breakout", "reversal", "combined"):
+            e = rep["setups"].get(k, {})
+            o, v = e.get("optimisation", {}), e.get("verification", {})
+            parts.append(f"{k[:4]} {o.get('expectancy_r')}R/{o.get('trades')} -> {v.get('expectancy_r')}R/{v.get('trades')}"
+                         f" [{rb.get(k, {}).get('verdict', '-')}]")
+        print(f"{sym:24s} " + " | ".join(parts), flush=True)
+
+    mgr = StudyManager()
+    try:
+        sid = mgr.submit(syms, name=args.name, settings=settings, wait_done=True, echo=echo)
+    finally:
+        mgr.shutdown()
+    with pg_connect() as conn:
+        status, err = conn.execute("SELECT status, error FROM orb2_studies WHERE id = %s", (sid,)).fetchone()
+    print(f"study {sid}: {status}{' - ' + err if err else ''}  (open the ORB Lab tab for the per-stock reports)")
+    return 0 if status == "done" else 1
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="marketdata", description=__doc__,
                                 formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -270,6 +303,13 @@ def build_parser() -> argparse.ArgumentParser:
             s.add_argument("--split", help="YYYY-MM-DD: in-sample before, out-of-sample from this date")
             s.add_argument("--top", type=int, default=20)
         s.set_defaults(func=fn)
+
+    s = sub.add_parser("orb2", help="ORB v2: optimise every stock separately, verify on the last months")
+    s.add_argument("--universe", default="NIFTY 50", help="index universe (default NIFTY 50)")
+    s.add_argument("--symbols", help="comma list instead of a universe (e.g. one stock)")
+    s.add_argument("--verify-months", type=int, default=3, help="held-out verification months (default 3)")
+    s.add_argument("--name")
+    s.set_defaults(func=cmd_orb2)
     return p
 
 

@@ -2,7 +2,7 @@
 
 import Link from "next/link";
 import { useMemo, useState } from "react";
-import { post, put, usePoll, type Subscription } from "@/lib/api";
+import { HISTORY_LABEL, post, put, usePoll, type Subscription } from "@/lib/api";
 import { duration, epochTime, hms, int, num, pct, tone, ymd } from "@/lib/format";
 import { useStatus } from "@/components/StatusProvider";
 import { useToast } from "@/components/Toast";
@@ -64,12 +64,12 @@ export default function Dashboard() {
 
         <div className="card">
           <h2>
-            Historical backfill
+            Historical data
             <span className="right">{w?.current ? <span className="pill running">working</span> : <span className="pill ok">idle</span>}</span>
           </h2>
           <div className="stat">
             {int(q?.done)}
-            <small>/ {int(q?.active)} up to date</small>
+            <small>/ {int(q?.active)} downloaded</small>
           </div>
           <div className="progress">
             <div style={{ width: `${Math.round(doneFraction * 100)}%` }} />
@@ -79,9 +79,15 @@ export default function Dashboard() {
               ? `${w.current.kind}${w.current.target ? ` · ${w.current.target}` : ""}${
                   (w.current.detail as { resolution?: string })?.resolution ? ` [${(w.current.detail as { resolution?: string }).resolution}]` : ""
                 }`
-              : "Waiting for new stocks"}
+              : "Idle · downloads only when you click Download"}
             {q && q.pending > 0 && ` · ${q.pending} queued · ~${duration(w?.eta_sec ?? 0)} left`}
             {q && q.error > 0 && <span className="err-text"> · {q.error} failed</span>}
+            {q && q.none > 0 && (
+              <>
+                {" · "}
+                <Link href="/instruments">{q.none} not downloaded</Link>
+              </>
+            )}
           </div>
         </div>
 
@@ -133,10 +139,11 @@ export default function Dashboard() {
           <span className="right row">
             <input type="search" placeholder="Filter…" value={filter} onChange={(e) => setFilter(e.target.value)} style={{ width: 180 }} />
             <button
-              disabled={!q?.active}
-              onClick={() => act(() => post("/api/subscriptions/backfill", {}), "Incremental refresh queued for all stocks")}
+              disabled={!q?.done}
+              title="Fetch new candles for every stock that has been downloaded before"
+              onClick={() => act(() => post("/api/subscriptions/backfill", { scope: "downloaded" }), "Update queued for downloaded stocks")}
             >
-              Refresh all history
+              Update downloaded history
             </button>
           </span>
         </h2>
@@ -178,7 +185,7 @@ export default function Dashboard() {
                     <td className="num muted">{qt?.candle ? `${num(qt.candle.o)} / ${num(qt.candle.h)} / ${num(qt.candle.l)} / ${num(qt.candle.c)}` : "–"}</td>
                     <td>
                       <span className={`pill ${r.backfill_status}`} title={r.backfill_message ?? ""}>
-                        {r.backfill_status === "done" ? "up to date" : r.backfill_status}
+                        {HISTORY_LABEL[r.backfill_status]}
                       </span>
                       {r.backfill_status === "error" && (
                         <div className="err-text" style={{ fontSize: 12, maxWidth: 260, whiteSpace: "normal" }}>
@@ -191,8 +198,9 @@ export default function Dashboard() {
                     <td>
                       <button
                         className="small"
-                        title="Re-download recent history"
-                        onClick={() => act(() => post("/api/subscriptions/backfill", { symbols: [r.symbol] }), `${r.ticker}: refresh queued`)}
+                        title={r.backfill_status === "none" ? "Download history" : "Fetch new candles since the last download"}
+                        disabled={r.backfill_status === "pending" || r.backfill_status === "running"}
+                        onClick={() => act(() => post("/api/subscriptions/backfill", { symbols: [r.symbol] }), `${r.ticker}: download queued`)}
                       >
                         ↻
                       </button>{" "}

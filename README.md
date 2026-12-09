@@ -12,13 +12,13 @@ The data layer for the Indian-equities backtesting tool:
 
 ```
  Next.js UI (ui/, :3000) ──/api/* proxy──▶ Python service (python -m marketdata serve, :8000)
-                                             ├─ worker:   backfills subscribed stocks ─▶ Postgres `candles`
+                                             ├─ worker:   downloads history on request ─▶ Postgres `candles`
                                              ├─ streamer: Fyers websocket ─────────────▶ Redis ticks / 1m candles
-                                             └─ schedule: symbol list 08:30, stream 09:00–15:35, refresh + verify 15:45
+                                             └─ schedule: symbol list 08:30, stream 09:00–15:35, top-up of downloaded stocks + verify 15:45
 ```
 
 - **Stocks are chosen in the UI** and stored in Postgres (`subscriptions`). There is no watchlist in any file.
-- **Ticking a stock and clicking Apply** queues its history download (5 years daily + 1 year of 1-minute, about 12 s per stock) and adds it to the live websocket immediately, with no restart. Unticking removes it from the stream. Stored candles are kept.
+- **Ticking a stock and clicking Apply** subscribes it: it appears on the Dashboard and joins the live websocket immediately, with no restart. **History is not downloaded automatically.** Click **Download** on the stock's row (or **Download history** for all stocks without history) to fetch every 1-minute candle Fyers serves (the last 365 days), about 6 s per stock. After that, the 15:45 job keeps downloaded stocks topped up. Unticking removes a stock from the stream; stored candles are kept.
 - **The full NSE symbol master** (about 10,265 instruments from Fyers) is synced into `instruments` every weekday. The picker groups it as Equity (2,647), SME (584), ETF (368), Index (130), and Bonds & other.
 - **Stream mode** is one of: *Auto* (weekdays 09:00–15:35 IST), *Always on*, or *Off*.
 
@@ -48,8 +48,8 @@ cd ui; npm start                   # http://localhost:3000   (npm run dev for de
 ```
 
 Then open <http://localhost:3000>:
-- **Select stocks**: search and filter, tick the stocks you want, then click **Apply**.
-- **Dashboard**: backfill progress with ETA, live prices, candle coverage, and the stream mode.
+- **Select stocks**: search and filter, tick the stocks you want, click **Apply**, then **Download** their history.
+- **Dashboard**: only your subscribed stocks, with download progress, live prices, candle coverage, and the stream mode.
 - **Verify**: data-quality checks and their latest results.
 - **Logs**: the service log.
 - **Settings**: Fyers credentials.
@@ -86,10 +86,13 @@ Step-by-step (Python venv + npm, both kept running by PM2, UI on port 9000): see
 | `status` | Candle counts in Postgres and streamer health in Redis. |
 | `backtest [--universe "NIFTY 50"] [--param key=value ...] [--start] [--end]` | One ORB backtest; stored like UI runs. |
 | `sweep [--grid orb-coarse\|file.json] [--split YYYY-MM-DD] [--param ...]` | Parameter optimisation, in-sample / out-of-sample. |
+| `orb2 --universe "NIFTY 50" \| --symbols NSE:INFY-EQ [--verify-months 3] [--name ..]` | ORB v2 per-stock study (same as the ORB Lab tab); prints one line per stock. |
 
 History depth, resolutions and Redis caps are in `config/settings.yaml`.
 
-## Backtesting (UI: Backtest tab)
+## Backtesting: original ORB v1 (CLI only)
+
+The UI tab for this was removed: every ORB Lab report already shows v1 (default settings and the best NIFTY 50 settings) as its baseline. Run v1 directly with `python -m marketdata backtest` / `sweep`; earlier runs stay in `backtest_runs` / `backtest_sweeps`.
 
 `marketdata/backtest/`:
 
@@ -119,15 +122,43 @@ The day filters (relative volume, range ÷ average daily range, gap direction, l
 
 Sweeps write `backtest_sweeps` and `backtest_sweep_results`. Each combination is scored on the in-sample period, before `split`, and reported for out-of-sample and for the whole period. Pick settings that hold up out-of-sample and in their neighbourhood, not just the top row.
 
+## ORB Lab: ORB v2 per-stock optimisation (UI: ORB Lab tab)
+
+ORB v2 lives in `marketdata/backtest/orb2/` and leaves the original ORB (`orb.py`) unchanged; that original is the baseline every report compares against. Each stock is optimised and reported **on its own**: no table or chart adds trades up across stocks. Results are in **price points per share and R** (multiples of the planned risk), with no brokerage.
+
+| File | Role |
+|---|---|
+| `features.py` | Causal features per minute: ATR14 / ADR20 from earlier days, running high/low, cumulative volume, efficiency ratio, volatility ratio, swing highs/lows. |
+| `regime.py` | Regime at each minute, ranked against the same stock at the same minute over the last 60 sessions: high volatility (top 25 % range expansion), trending (top 33 % efficiency), otherwise sideways. |
+| `engine.py` | Position book shared by both setups: stop/target/partial/break-even/trailing/time exit, square-off 15:15. Same conservative fills as v1 (stop wins ties, gaps fill at the open, trailing moves from the next bar). |
+| `breakout.py` | Breakout continuation: range length, trigger (close / wick / N closes), buffer, entry (immediate, next open, pullback), volume and distance filters, 7 stop types, R targets, management, max trades per day. |
+| `reversal.py` | Reversal after a failed breakout: minimum excursion, retests, failure back inside the range, rejection candle, own stops and targets (R, opposite side of the range, none). |
+| `combined.py` | Both setups, one position at a time; breakout first on the same bar. |
+| `metrics.py` | Statistics (win rate, points, payoff, PF, expectancy R with a 90 % bootstrap range, drawdown, streaks, MFE/MAE, exits, half-Kelly) and the selection score. |
+| `optimize.py` | Staged optimisation per stock and setup: (1) entry rules, (2) stop × target × management, (3) filters. Score = t-statistic of daily R minus a drawdown penalty, averaged with neighbouring settings. Builds report sections A–F and the v1 baseline. |
+| `study.py` | `StudyManager`: one study at a time, stocks in a process pool; results in `orb2_studies`, `orb2_reports`, `orb2_trades`; every tested combination in `data/orb2/study_<id>/<symbol>.json.gz`. |
+
+Periods:
+
+- **Optimisation**: everything before the last `verify_months` (default 3). All rule choices are made here.
+- **Walk-forward**: 3 anchored folds over the second half of the optimisation period. Each fold re-runs the full optimisation on its earlier data and trades the next window blind.
+- **Verification**: the last `verify_months`, never used for selection. Judge a stock on this column.
+
+Verdicts (section E): *robust* (verification and walk-forward both positive, and the verification 90 % range above zero); *promising* (both positive, but the range still includes zero); *mixed* (only one of the two positive); *deteriorated* (positive in optimisation only); *inconclusive* (under 10 verification trades); *no edge* (not positive even in optimisation). With 1 year of 1-minute data (Fyers Standard plan), a stock has about 186 optimisation and 61 verification sessions, so verification samples are small; more history (Prime) narrows the ranges without code changes.
+
+Position size does not change points, R or win rate. Reports show ₹ at a fixed ₹1,000 risk per trade and a half-Kelly upper bound (capped at 2 %) as a sizing guide.
+
+Tests: `python -m unittest tests.test_orb2`.
+
 ## Fyers Standard plan limits (measured)
 
 | | Daily | 1-minute |
 |---|---|---|
-| History depth | ~5 years | ~1 year |
+| History depth | ~5 years | exactly 365 days (all intraday resolutions) |
 | Max range per request | 366 days | 100 days |
 | Rate limit | 5 req/s, **50 req/min** | same |
 
-The collector sends one request every 1.3 s (`FYERS_HISTORY_INTERVAL` in `.env`; Prime accounts can lower it) and waits out `-360` rate-limit errors. Start dates in `config/settings.yaml` accept lookbacks such as `5y` and `1y`. Ranges older than the plan allows return `-50 Invalid input`; the collector skips them and moves on to newer ones. A first backfill of 10 symbols (5 years daily + 1 year of 1-minute data, about 930k candles) takes about 90 s.
+The collector sends one request every 1.3 s (`FYERS_HISTORY_INTERVAL` in `.env`; Prime accounts can lower it) and waits out `-360` rate-limit errors. Start dates in `config/settings.yaml` accept `max` (deepest history Fyers serves; the default, 1-minute only), a date, or a lookback such as `18m`. Ranges older than the plan allows return `-50 Invalid input`; the collector skips them and moves on to newer ones. A first download of one stock (365 days of 1-minute data, about 93k candles) takes 4 requests, about 6 s.
 
 ## Verification checks
 
@@ -154,6 +185,7 @@ instruments, subscriptions, app_settings    -- symbol master, selected stocks, U
 index_members(index_name, symbol)           -- NIFTY 50 / NEXT 50 / BANK constituents
 backtest_runs, backtest_trades              -- single backtests and every simulated trade
 backtest_sweeps, backtest_sweep_results     -- optimisation grids and per-combination IS/OOS metrics
+orb2_studies, orb2_reports, orb2_trades     -- ORB Lab studies, per-stock reports and the trades of the final picks
 ```
 
 Example:
@@ -202,3 +234,8 @@ docker compose up -d --wait
 Terminal 2: frontend (Next.js on port 3000)
 cd ui
 npm start
+
+
+pm2 start /home/admin/workspace/stock_analyzer/.venv/bin/python \
+  --name backend-stock \
+  -- -m marketdata serve

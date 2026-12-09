@@ -1,7 +1,8 @@
 """Collector engine: the long-running brain behind the UI.
 
 Threads
-  worker     backfills subscribed stocks (DB-driven queue: subscriptions.backfill_status = 'pending')
+  worker     downloads history for stocks the user asked for (DB-driven queue: backfill_status = 'pending';
+             subscribing alone never downloads; EOD/catch-up only top up already-downloaded stocks)
              and runs one-off tasks (login, symbol-master sync, verify). Everything that calls the
              Fyers REST API runs here, so the 50 req/min limit is respected by construction.
   streamer   keeps the websocket in line with the active subscriptions and the stream mode;
@@ -113,9 +114,9 @@ class Engine:
         log.info("Subscriptions: +%d -%d (unknown: %s)", len(res["added"]), removed, res["unknown"][:5])
         return {**res, "removed": removed}
 
-    def request_backfill(self, symbols: list[str] | None, full: bool) -> int:
+    def request_backfill(self, symbols: list[str] | None, full: bool, scope: str = "all") -> int:
         with pg.connect() as conn:
-            n = subs.queue_backfill(conn, symbols, full)
+            n = subs.queue_backfill(conn, symbols, full, scope)
         self.wake.set()
         return n
 
@@ -218,16 +219,16 @@ class Engine:
                 msg = f"{res['instruments']} instruments"
             elif kind == "catchup":
                 with pg.connect() as conn:
-                    n = subs.queue_backfill(conn, None, False)
+                    n = subs.queue_backfill(conn, None, False, "downloaded")
                 self._backfill_reference()
-                msg = f"queued {n} subscriptions for incremental refresh"
+                msg = f"queued {n} downloaded stocks for incremental refresh"
             elif kind == "eod":
                 with pg.connect() as conn:
-                    n = subs.queue_backfill(conn, None, False)
+                    n = subs.queue_backfill(conn, None, False, "downloaded")
                     subs.set_setting(conn, "last_eod", now_ist().date().isoformat())
                 self._backfill_reference()
                 self._verify_after_drain = True
-                msg = f"queued {n} subscriptions; verify runs when done"
+                msg = f"queued {n} downloaded stocks; verify runs when done"
             elif kind == "verify":
                 msg = self._verify(int(params.get("spot_check", 2)), not params.get("no_api"))
             else:
@@ -279,9 +280,9 @@ class Engine:
 
     def _verify(self, spot_check: int, use_api: bool) -> str:
         with pg.connect() as conn:
-            symbols = subs.active_symbols(conn)
+            symbols = subs.downloaded_symbols(conn)
         if not symbols:
-            return "no subscriptions to verify"
+            return "no downloaded stocks to verify"
         reports = verify.run(self.settings, symbols, list(self.settings.historical_resolutions),
                              spot_days=spot_check, use_api=use_api,
                              fetcher=self._fetcher_for_today() if use_api and spot_check else None)

@@ -13,14 +13,14 @@ from datetime import date, datetime, timedelta, timezone
 from typing import Iterator
 
 from .auth import get_fyers
-from .config import IST
+from .config import INTRADAY_HISTORY_DAYS, IST
 from .db import postgres as pg
 
 log = logging.getLogger(__name__)
 
 # Fyers limits (verified on a Standard plan, Dec 2026): 366 days/request for daily,
 # 100 days/request for minute resolutions; 5 req/s and 50 req/min. History depth on
-# Standard: ~5 years daily, ~1 year intraday. Older ranges return code -50 "Invalid input".
+# Standard: ~5 years daily, exactly 365 days intraday. Older ranges return code -50 "Invalid input".
 DAILY_CHUNK_DAYS = 365
 INTRADAY_CHUNK_DAYS = 100
 SECONDS_CHUNK_DAYS = 25
@@ -158,6 +158,10 @@ def backfill_series(conn, fetcher: HistoryFetcher, symbol: str, resolution: str,
                     default_start: date, end: date, full: bool = False) -> int:
     last = None if full else pg.last_ts(conn, symbol, resolution)
     start = last.astimezone(IST).date() if last else default_start
+    if not is_daily(resolution):
+        # Intraday depth is a rolling 365 days. Clamp here (not only when settings are loaded), so a
+        # service running for days never asks for a range that has just fallen out of the window.
+        start = max(start, datetime.now(IST).date() - timedelta(days=INTRADAY_HISTORY_DAYS))
     if start > end:
         return 0
 
@@ -166,19 +170,28 @@ def backfill_series(conn, fetcher: HistoryFetcher, symbol: str, resolution: str,
     chunks = list(date_chunks(start, end, chunk_days(resolution)))
     log.info("%s [%s] fetching %s -> %s (%d request%s)%s", symbol, resolution, start, end,
              len(chunks), "" if len(chunks) == 1 else "s", "" if last is None else " [incremental]")
+    nudges = 0   # at the depth boundary, retry the oldest chunk a day later instead of losing all of it
     for chunk_start, chunk_end in chunks:
-        try:
-            candles = fetcher.fetch(symbol, resolution, chunk_start, chunk_end)
-        except FyersApiError as exc:
-            conn.rollback()
-            pg.log_fetch(conn, symbol, resolution, chunk_start, chunk_end, 0, "error", str(exc))
-            conn.commit()
-            if exc.code == _OUT_OF_RANGE_CODE and not got_data:
+        candles = None
+        while candles is None:
+            try:
+                candles = fetcher.fetch(symbol, resolution, chunk_start, chunk_end)
+            except FyersApiError as exc:
+                conn.rollback()
+                pg.log_fetch(conn, symbol, resolution, chunk_start, chunk_end, 0, "error", str(exc))
+                conn.commit()
+                if exc.code != _OUT_OF_RANGE_CODE or got_data:
+                    raise
+                if nudges < 3 and chunk_start < chunk_end:
+                    nudges += 1
+                    chunk_start += timedelta(days=1)
+                    continue
                 # Range is older than the plan's history depth: skip ahead to newer chunks.
                 log.warning("%s [%s] %s..%s not available (beyond history depth); skipping",
                             symbol, resolution, chunk_start, chunk_end)
-                continue
-            raise
+                break
+        if candles is None:
+            continue
         got_data = got_data or bool(candles)
         rows = to_rows(symbol, resolution, candles)
         changed = pg.upsert_candles(conn, rows)

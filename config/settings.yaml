@@ -2,13 +2,14 @@
 # Postgres (table `subscriptions`); there is no watchlist in this file.
 
 historical:
-  # resolution -> where to start when a newly subscribed stock has no data yet:
-  # a date ("2023-01-01") or a lookback from today ("5y", "18m", "90d").
-  # Later runs are incremental. Fyers Standard plan depth: ~5 years daily, ~1 year intraday.
+  # resolution -> where a stock's first download starts; later downloads are incremental.
+  # Values: "max" (as far back as Fyers serves), a date ("2023-01-01"), or a lookback ("18m", "90d").
+  # Fyers depth (probed 2026-12-09): intraday = exactly the last 365 days; daily ~5 years.
   # Fyers resolutions: D, 1, 2, 3, 5, 10, 15, 20, 30, 45, 60, 120, 180, 240
+  # Only 1-minute candles are stored (other timeframes can be built from them).
+  # To also store daily candles, add:   D: "max"
   resolutions:
-    D: "5y"
-    "1": "1y"
+    "1": "max"
 
 realtime:
   tick_stream_maxlen: 50000      # raw ticks kept per symbol in Redis

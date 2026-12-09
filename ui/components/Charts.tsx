@@ -1,20 +1,21 @@
 "use client";
 
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { int } from "@/lib/format";
 
 // Chart colors are CSS variables (globals.css): --series-1 (blue), --neg (red), validated light + dark.
 
+/** Width of an element; a callback ref, so it also works when the element mounts after the first render. */
 function useWidth<T extends HTMLElement>() {
-  const ref = useRef<T>(null);
+  const [el, setEl] = useState<T | null>(null);
   const [w, setW] = useState(0);
   useEffect(() => {
-    if (!ref.current) return;
+    if (!el) return;
     const ro = new ResizeObserver(([e]) => setW(Math.floor(e.contentRect.width)));
-    ro.observe(ref.current);
+    ro.observe(el);
     return () => ro.disconnect();
-  }, []);
-  return [ref, w] as const;
+  }, [el]);
+  return [setEl, w] as const;
 }
 
 /** Clean axis ticks covering [lo, hi]. */
@@ -48,10 +49,14 @@ const PAD = { l: 56, r: 64, t: 12, b: 26 };
 
 // ------------------------------------------------------------------ equity curve
 
-export function EquityChart({ data, height = 260, marker }: {
+/** Points on an axis or in a tooltip: up to two decimals, no trailing zeros. */
+const ptsFmt = (v: number) => new Intl.NumberFormat("en-IN", { maximumFractionDigits: 2 }).format(v);
+
+export function EquityChart({ data, height = 260, marker, unit = "inr" }: {
   data: [string, number, number, number][];   // date, day P&L, cumulative, trades
   height?: number;
   marker?: { date: string; label: string };   // e.g. the out-of-sample start
+  unit?: "inr" | "pts";                       // rupees (whole numbers) or price points
 }) {
   const [ref, width] = useWidth<HTMLDivElement>();
   const [hover, setHover] = useState<number | null>(null);
@@ -76,8 +81,15 @@ export function EquityChart({ data, height = 260, marker }: {
       }
     });
     const every = Math.max(1, Math.ceil(months.length / Math.max(1, Math.floor(iw / 56))));
-    return { yt, x, y, line, area, months: months.filter((_, k) => k % every === 0), fmt: axisFmt(yt) };
-  }, [data, iw, ih]);
+    const kept: typeof months = [];
+    for (const mo of months.filter((_, k) => k % every === 0)) { // a partial first month can sit right next to the second
+      if (!kept.length || x(mo.i) - x(kept[kept.length - 1].i) >= 48) kept.push(mo);
+      else if (kept.length === 1) kept[0] = { ...mo, label: mo.label.includes(" ") ? mo.label : `${mo.label} ${data[mo.i][0].slice(2, 4)}` };
+    }
+    return { yt, x, y, line, area, months: kept, fmt: unit === "pts" ? ptsFmt : axisFmt(yt) };
+  }, [data, iw, ih, unit]);
+  const val = unit === "pts" ? ptsFmt : int;
+  const what = unit === "pts" ? "points" : "rupees";
 
   if (!data.length) return <div className="empty">No trades in this period.</div>;
 
@@ -93,7 +105,7 @@ export function EquityChart({ data, height = 260, marker }: {
   const h = hover !== null ? data[hover] : null;
   return (
     <div ref={ref} className="chart">
-      <svg width={W} height={height} role="img" aria-label={`Cumulative P&L, ending at ${int(last[2])} rupees`}>
+      <svg width={W} height={height} role="img" aria-label={`Cumulative P&L, ending at ${val(last[2])} ${what}`}>
         {geo.yt.map((t) => (
           <g key={t}>
             <line x1={PAD.l} x2={PAD.l + iw} y1={geo.y(t)} y2={geo.y(t)} className={t === 0 ? "axis0" : "grid"} />
@@ -124,68 +136,8 @@ export function EquityChart({ data, height = 260, marker }: {
       {h && (
         <div className="tip" style={{ left: Math.min(geo.x(hover!) + 12, W - 180), top: 8 }}>
           <div className="tip-h">{h[0]}</div>
-          <div><b>{int(h[2])}</b> <span className="muted">cumulative</span></div>
-          <div><b className={h[1] > 0 ? "up" : h[1] < 0 ? "down" : ""}>{h[1] > 0 ? "+" : ""}{int(h[1])}</b> <span className="muted">that day · {h[3]} trades</span></div>
-        </div>
-      )}
-    </div>
-  );
-}
-
-// ------------------------------------------------------------------ signed columns (monthly P&L)
-
-export function SignedColumns({ data, height = 200 }: { data: { key: string; value: number; sub?: string }[]; height?: number }) {
-  const [ref, width] = useWidth<HTMLDivElement>();
-  const [hover, setHover] = useState<number | null>(null);
-  const W = Math.max(width, 200);
-  const pad = { ...PAD, r: 12 };
-  const iw = W - pad.l - pad.r;
-  const ih = height - pad.t - pad.b;
-  const vals = data.map((d) => d.value);
-  const yt = ticks(Math.min(0, ...vals), Math.max(0, ...vals), 4);
-  const y0 = yt[0], y1 = yt[yt.length - 1];
-  const y = (v: number) => pad.t + ih - ((v - y0) / (y1 - y0 || 1)) * ih;
-  const fmt = axisFmt(yt);
-  const band = iw / Math.max(1, data.length);
-  const bw = Math.min(24, band * 0.7);
-
-  function bar(i: number, v: number) {
-    const x = pad.l + i * band + (band - bw) / 2;
-    const yb = y(0), yv = y(v);
-    const hgt = Math.abs(yb - yv);
-    if (hgt < 0.5) return "";
-    const r = Math.min(4, hgt, bw / 2);
-    if (v > 0) // rounded top, square at the baseline
-      return `M${x},${yb}V${yv + r}Q${x},${yv} ${x + r},${yv}H${x + bw - r}Q${x + bw},${yv} ${x + bw},${yv + r}V${yb}Z`;
-    return `M${x},${yb}V${yv - r}Q${x},${yv} ${x + r},${yv}H${x + bw - r}Q${x + bw},${yv} ${x + bw},${yv - r}V${yb}Z`;
-  }
-
-  if (!data.length) return <div className="empty">No data.</div>;
-  const hd = hover !== null ? data[hover] : null;
-  return (
-    <div ref={ref} className="chart">
-      <svg width={W} height={height} role="img" aria-label="P&L per month">
-        {yt.map((t) => (
-          <g key={t}>
-            <line x1={pad.l} x2={pad.l + iw} y1={y(t)} y2={y(t)} className={t === 0 ? "axis0" : "grid"} />
-            <text x={pad.l - 8} y={y(t)} className="tick" textAnchor="end" dominantBaseline="middle">{fmt(t)}</text>
-          </g>
-        ))}
-        {data.map((d, i) => (
-          <g key={d.key} onPointerEnter={() => setHover(i)} onPointerLeave={() => setHover(null)}>
-            <rect x={pad.l + i * band} y={pad.t} width={band} height={ih} fill="transparent" />
-            <path d={bar(i, d.value)} className={`col ${d.value >= 0 ? "pos" : "neg"} ${hover === i ? "hl" : ""}`} />
-            <text x={pad.l + i * band + band / 2} y={height - 8} className="tick" textAnchor="middle">
-              {band >= 34 || i % Math.ceil(34 / band) === 0 ? d.key : ""}
-            </text>
-          </g>
-        ))}
-      </svg>
-      {hd && (
-        <div className="tip" style={{ left: Math.min(pad.l + hover! * band + band, W - 170), top: 8 }}>
-          <div className="tip-h">{hd.key}</div>
-          <div><b>{hd.value > 0 ? "+" : ""}{int(hd.value)}</b> <span className="muted">net P&L</span></div>
-          {hd.sub && <div className="muted">{hd.sub}</div>}
+          <div><b>{val(h[2])}</b> <span className="muted">cumulative{unit === "pts" ? " pts" : ""}</span></div>
+          <div><b className={h[1] > 0 ? "up" : h[1] < 0 ? "down" : ""}>{h[1] > 0 ? "+" : ""}{val(h[1])}</b> <span className="muted">that day · {h[3]} trades</span></div>
         </div>
       )}
     </div>

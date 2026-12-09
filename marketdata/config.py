@@ -106,15 +106,24 @@ class Settings:
 
 
 _RELATIVE_MARGIN_DAYS = 3   # stay just inside the broker's lookback window
+# Fyers serves intraday candles (1, 5, 60-minute ...) for exactly the last 365 days (probed 2026-12-09:
+# today-365 works, today-366 returns -50). `max` in settings.yaml means "as far back as Fyers allows".
+INTRADAY_HISTORY_DAYS = 365
+DAILY_MAX_LOOKBACK = "5y"
 
 
-def _to_date(value) -> date:
-    """Accept a date, 'YYYY-MM-DD', or a lookback like '5y', '18m', '90d' (relative to today IST)."""
+def _to_date(value, resolution: str = "1") -> date:
+    """Accept a date, 'YYYY-MM-DD', a lookback like '5y', '18m', '90d' (relative to today IST),
+    or 'max' = the deepest history Fyers serves for that resolution."""
     if isinstance(value, datetime):
         return value.date()
     if isinstance(value, date):
         return value
     text = str(value).strip().lower()
+    if text == "max":
+        if resolution.upper() in ("D", "1D"):
+            return _to_date(DAILY_MAX_LOOKBACK)
+        return datetime.now(IST).date() - timedelta(days=INTRADAY_HISTORY_DAYS)
     if text[:-1].isdigit() and text[-1:] in ("y", "m", "d"):
         n, unit = int(text[:-1]), text[-1]
         today = datetime.now(IST).date()
@@ -133,7 +142,8 @@ def load_settings(path: Path = SETTINGS_FILE) -> Settings:
     rt = raw.get("realtime") or {}
     ver = raw.get("verification") or {}
     # YAML parses unquoted `1:` as int and `2020-01-01` as date; normalise both.
-    resolutions = {str(k).strip(): _to_date(v) for k, v in (hist.get("resolutions") or {"D": "5y", "1": "1y"}).items()}
+    resolutions = {str(k).strip(): _to_date(v, str(k).strip())
+                   for k, v in (hist.get("resolutions") or {"1": "max"}).items()}
     return Settings(
         historical_resolutions=resolutions,
         tick_stream_maxlen=int(rt.get("tick_stream_maxlen", 50_000)),

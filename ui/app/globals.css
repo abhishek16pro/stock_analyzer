@@ -175,3 +175,9 @@ tr.sel td { background: var(--accent-soft); }
 textarea.code { width: 100%; min-height: 180px; font: 12px/1.45 var(--mono); color: var(--text); background: var(--bg); border: 1px solid var(--line);
                 border-radius: 6px; padding: 8px; resize: vertical; }
 .note { background: var(--warn-bg); color: var(--text); border-radius: 8px; padding: 8px 12px; font-size: 13px; margin-bottom: 12px; }
+
+/* ORB Lab */
+.card h3.sect { font-size: 13px; font-weight: 600; margin: 20px 0 8px; display: flex; align-items: center; gap: 6px; }
+.card h3.sect:first-child { margin-top: 4px; }
+.seg [class^="dot-"] { display: inline-block; width: 7px; height: 7px; border-radius: 50%; margin-left: 4px; vertical-align: 1px; background: var(--muted); }
+.seg .dot-ok { background: var(--ok); } .seg .dot-warn { background: var(--warn); } .seg .dot-fail { background: var(--fail); }

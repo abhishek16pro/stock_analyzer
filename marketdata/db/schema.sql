@@ -65,11 +65,13 @@ CREATE TABLE IF NOT EXISTS subscriptions (
     active           BOOLEAN     NOT NULL DEFAULT TRUE,
     added_at         TIMESTAMPTZ NOT NULL DEFAULT now(),
     updated_at       TIMESTAMPTZ NOT NULL DEFAULT now(),
-    backfill_status  TEXT        NOT NULL DEFAULT 'pending',   -- pending | running | done | error
+    backfill_status  TEXT        NOT NULL DEFAULT 'none',      -- none (not downloaded) | pending | running | done | error
     backfill_message TEXT,
     backfill_full    BOOLEAN     NOT NULL DEFAULT FALSE,       -- next backfill ignores existing data
     backfilled_at    TIMESTAMPTZ
 );
+-- History is downloaded only when the user asks (Download button), never on subscribe.
+ALTER TABLE subscriptions ALTER COLUMN backfill_status SET DEFAULT 'none';
 CREATE INDEX IF NOT EXISTS subscriptions_queue_idx ON subscriptions (backfill_status, updated_at) WHERE active;
 
 -- Small key/value store for service settings and bookkeeping (stream mode, last EOD run, ...).
@@ -157,3 +159,48 @@ CREATE TABLE IF NOT EXISTS backtest_sweep_results (
     score       DOUBLE PRECISION,
     PRIMARY KEY (sweep_id, combo)
 );
+
+-- ORB v2 studies: stock-by-stock optimisation, walk-forward, frozen verification (marketdata/backtest/orb2).
+CREATE TABLE IF NOT EXISTS orb2_studies (
+    id           BIGSERIAL   PRIMARY KEY,
+    created_at   TIMESTAMPTZ NOT NULL DEFAULT now(),
+    finished_at  TIMESTAMPTZ,
+    name         TEXT,
+    status       TEXT        NOT NULL DEFAULT 'queued',   -- queued | running | done | error | cancelled
+    symbols      TEXT[]      NOT NULL,
+    settings     JSONB       NOT NULL,
+    code_version TEXT,                                    -- hash of the strategy code, for reproducibility
+    progress     JSONB       NOT NULL DEFAULT '{}',
+    error        TEXT
+);
+CREATE TABLE IF NOT EXISTS orb2_reports (
+    study_id   BIGINT NOT NULL REFERENCES orb2_studies (id) ON DELETE CASCADE,
+    symbol     TEXT   NOT NULL,
+    status     TEXT   NOT NULL,
+    summary    JSONB  NOT NULL,        -- compact row for the study table
+    report     JSONB  NOT NULL,        -- full per-stock report
+    PRIMARY KEY (study_id, symbol)
+);
+CREATE TABLE IF NOT EXISTS orb2_trades (
+    study_id   BIGINT  NOT NULL REFERENCES orb2_studies (id) ON DELETE CASCADE,
+    symbol     TEXT    NOT NULL,
+    setup      TEXT    NOT NULL,       -- breakout | reversal | combined
+    period     TEXT    NOT NULL,       -- optimisation | verification
+    day        DATE    NOT NULL,
+    side       SMALLINT NOT NULL,
+    entry_time TEXT    NOT NULL,
+    exit_time  TEXT    NOT NULL,
+    entry      DOUBLE PRECISION NOT NULL,
+    stop       DOUBLE PRECISION,
+    target     DOUBLE PRECISION,
+    exit       DOUBLE PRECISION NOT NULL,
+    reason     TEXT    NOT NULL,
+    partial    BOOLEAN NOT NULL DEFAULT FALSE,
+    pts        DOUBLE PRECISION NOT NULL,
+    r          DOUBLE PRECISION NOT NULL,
+    mfe        DOUBLE PRECISION,
+    mae        DOUBLE PRECISION,
+    regime     TEXT,
+    source     TEXT                    -- for combined trades: which setup produced it
+);
+CREATE INDEX IF NOT EXISTS orb2_trades_idx ON orb2_trades (study_id, symbol, setup, day);

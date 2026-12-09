@@ -5,7 +5,19 @@ import { useCallback, useEffect, useRef, useState } from "react";
 // ------------------------------------------------------------------ types (mirror marketdata/service/api.py)
 
 export type Category = "equity" | "sme" | "etf" | "index" | "other";
-export type BackfillStatus = "pending" | "running" | "done" | "error";
+export type BackfillStatus = "none" | "pending" | "running" | "done" | "error";
+
+/** History download state as shown to the user ("none" = subscribed but not downloaded yet). */
+export const HISTORY_LABEL: Record<BackfillStatus, string> = {
+  none: "not downloaded",
+  pending: "queued",
+  running: "downloading",
+  done: "downloaded",
+  error: "download failed",
+};
+
+/** Download scope for POST /api/subscriptions/backfill. */
+export type BackfillScope = "all" | "downloaded" | "missing";
 
 export interface Status {
   now: string;
@@ -45,6 +57,7 @@ export interface Instrument {
   lot_size: number | null;
   subscribed: boolean;
   backfill_status: BackfillStatus | null;
+  backfilled_at: string | null;
 }
 
 export interface InstrumentSummary {
@@ -94,6 +107,164 @@ export interface CredentialField {
   value: string;
 }
 
+// ------------------------------------------------------------------ ORB v2 / ORB Lab (mirror marketdata/service/orb2_api.py)
+
+export type Orb2Setup = "breakout" | "reversal" | "combined";
+export type Orb2Regime = "trending" | "sideways" | "high_vol";
+export type Orb2Period = "optimisation" | "verification";
+
+/** One block of trade statistics (marketdata/backtest/orb2/metrics.py summary). Points and R, no costs. */
+export interface Orb2Metrics {
+  trades: number;
+  wins?: number;
+  losses?: number;
+  win_rate?: number | null;
+  net_pts?: number | null;
+  avg_pts?: number | null;
+  avg_win_pts?: number | null;
+  avg_loss_pts?: number | null;
+  payoff?: number | null;
+  profit_factor?: number | null;
+  expectancy_r?: number | null;
+  expectancy_r_90?: [number | null, number | null];
+  avg_win_r?: number | null;
+  avg_loss_r?: number | null;
+  net_r?: number | null;
+  max_dd_pts?: number | null;
+  max_dd_r?: number | null;
+  max_win_streak?: number;
+  max_loss_streak?: number;
+  top3_share?: number | null;
+  avg_mfe_pts?: number | null;
+  avg_mae_pts?: number | null;
+  avg_risk_pts?: number | null;
+  exits?: Record<"stop" | "target" | "time" | "eod", number>;
+  target_rate?: number | null;
+  stop_rate?: number | null;
+  planned_rr?: number | null;
+  net_rupees?: number | null;
+  max_dd_rupees?: number | null;
+  kelly_half_pct?: number | null;
+}
+
+export interface Orb2Progress { done: number; total: number; elapsed_sec?: number; errors?: number; last?: string }
+
+export interface Orb2StudyRow {
+  id: number;
+  name: string;
+  created_at: string;
+  finished_at: string | null;
+  status: "running" | "done" | "error" | "cancelled";
+  stocks: number;
+  progress: Orb2Progress | null;
+  error: string | null;
+  code_version: string;
+}
+
+export interface Orb2Brief { trades: number; win_rate: number | null; profit_factor: number | null; expectancy_r: number | null; net_pts: number | null }
+
+export interface Orb2StockRow {
+  symbol: string;
+  ticker: string;
+  name: string;
+  status: "done" | "error";
+  error?: string | null;
+  suitability?: string;
+  best_overall?: Orb2Setup | null;
+  breakout?: { verdict: string | null; opt: Orb2Brief; ver: Orb2Brief; wf_exp_r: number | null };
+  reversal?: { verdict: string | null; opt: Orb2Brief; ver: Orb2Brief; wf_exp_r: number | null };
+  combined?: { verdict: string | null; opt: Orb2Brief; ver: Orb2Brief; wf_exp_r: number | null };
+}
+
+export interface Orb2Study extends Omit<Orb2StudyRow, "stocks"> {
+  symbols: string[];
+  settings: Record<string, unknown>;
+  stocks: Orb2StockRow[];
+}
+
+export interface Orb2Meta {
+  stocks: { symbol: string; ticker: string; name: string; first: string | null; last: string | null }[];
+  universes: Record<string, string[]>;
+  settings: { verify_months: number; wf_folds: number; risk_amount: number; min_trades: Record<string, number>; [k: string]: unknown };
+  busy: number | null;
+}
+
+type PeriodPair = { optimisation: Orb2Metrics; verification: Orb2Metrics };
+
+export interface Orb2SetupReport extends Partial<PeriodPair> {
+  status: string; // "ok" or why it is missing
+  config?: Record<string, number> | null;
+  parameters?: [string, string][];
+  tested_combinations?: number;
+  stages?: { stage: number; combinations: number; top: { config: Record<string, number>; score: number; trades: number; exp_r: number; pf: number; net_pts: number }[] }[];
+  regimes?: { optimisation: Partial<Record<Orb2Regime, Orb2Metrics>>; verification: Partial<Record<Orb2Regime, Orb2Metrics>> };
+  regime_filter?: PeriodPair & { allowed: Orb2Regime[]; rule: string };
+  walk_forward?: { combined_test_windows: Orb2Metrics; folds: (Orb2Metrics & { fold: number; same_as_final?: boolean })[] };
+  // combined only
+  parts?: string[];
+  rules?: string;
+  by_setup?: Record<string, PeriodPair>;
+}
+
+export interface Orb2Robustness {
+  verdict: string;
+  expectancy_r?: [number | null, number | null];
+  profit_factor?: [number | null, number | null];
+  win_rate?: [number | null, number | null];
+  dd_r_per_trade?: [number | null, number | null];
+  expectancy_retained?: number | null;
+  profitable_in_verification?: boolean;
+  verification_range_above_zero?: boolean;
+  verification_trades?: number;
+  walk_forward_positive?: boolean | null;
+  regime_dependence?: { best_regime: string | null; share_of_profit: number | null };
+  regime_filter_helps?: boolean;
+}
+
+export interface Orb2Report {
+  symbol: string;
+  status: "done" | "error";
+  error?: string;
+  runtime_sec?: number;
+  data: {
+    first: string; last: string; sessions: number; verify_start: string;
+    optimisation_sessions: number; verification_sessions: number;
+    folds: { train_end: string; test: [string, string] }[];
+    median_atr_pts: number; avg_price: number;
+  };
+  settings: Record<string, unknown> & { risk_amount: number };
+  setups: Partial<Record<Orb2Setup, Orb2SetupReport>>;
+  baseline: { note: string; v1_defaults?: PeriodPair & { params: Record<string, unknown> }; v1_nifty50_best?: PeriodPair & { params: Record<string, unknown> } };
+  robustness: Partial<Record<Orb2Setup, Orb2Robustness>>;
+  recommendation: Record<string, string | string[] | null>;
+}
+
+export interface Orb2Trade {
+  day: string;
+  period: Orb2Period;
+  side: number; // 1 long, -1 short
+  entry_time: string;
+  exit_time: string;
+  entry: number;
+  stop: number | null;
+  target: number | null;
+  exit: number;
+  reason: "stop" | "target" | "time" | "eod";
+  partial: boolean;
+  pts: number;
+  r: number;
+  mfe: number | null;
+  mae: number | null;
+  regime: Orb2Regime | null;
+  source: string;
+}
+
+export interface Orb2Trades {
+  total: number;
+  rows: Orb2Trade[];
+  equity: [string, number, number, number, Orb2Period][]; // day, points that day, cumulative points, trades, period
+}
+
 // ------------------------------------------------------------------ fetch
 
 export async function api<T>(path: string, init: RequestInit = {}): Promise<T> {
@@ -109,6 +280,7 @@ export async function api<T>(path: string, init: RequestInit = {}): Promise<T> {
 
 export const post = <T,>(path: string, body: unknown = {}) => api<T>(path, { method: "POST", body: JSON.stringify(body) });
 export const put = <T,>(path: string, body: unknown = {}) => api<T>(path, { method: "PUT", body: JSON.stringify(body) });
+export const del = <T,>(path: string) => api<T>(path, { method: "DELETE" });
 
 /** Poll a GET endpoint. Pauses while the tab is hidden. Pass null to disable. */
 export function usePoll<T>(path: string | null, intervalMs: number) {
@@ -141,124 +313,3 @@ export function usePoll<T>(path: string | null, intervalMs: number) {
 
   return { data, error, reload: load };
 }
-
-// ------------------------------------------------------------------ backtest (mirror marketdata/service/backtest_api.py)
-
-export type ParamValue = string | number | boolean;
-export type Params = Record<string, ParamValue>;
-
-export interface Metrics {
-  trades: number;
-  days?: number;
-  active_days?: number;
-  win_rate: number | null;
-  net_pnl: number | null;
-  gross_win?: number | null;
-  gross_loss?: number | null;
-  profit_factor: number | null;
-  avg_pnl: number | null;
-  avg_pnl_pct: number | null;
-  sum_pnl_pct?: number | null;
-  avg_r: number | null;
-  max_dd: number | null;
-  return_pct: number | null;
-  max_dd_pct: number | null;
-  ret_dd: number | null;
-  sharpe: number | null;
-  trades_per_day?: number | null;
-  symbols?: number;
-  seconds?: number;
-  stocks_profitable?: number;
-  stocks?: number;
-}
-
-export interface BreakdownRow extends Metrics {
-  key: string;
-  avg_entry?: number | null;
-}
-
-export interface BacktestMeta {
-  defaults: Params;
-  options: Record<string, string[]>;
-  presets: Record<string, Record<string, unknown[]>>;
-  symbols: { symbol: string; ticker: string; name: string; bars: number; first: string; last: string }[];
-  universes: Record<string, string[]>;
-  coverage: { first: string | null; last: string | null };
-  busy: { run?: number | null; sweep?: number | null };
-}
-
-export interface RunSummary {
-  id: number;
-  created_at: string;
-  finished_at: string | null;
-  name: string | null;
-  status: "running" | "done" | "error";
-  error: string | null;
-  params: Params;
-  symbols: number;
-  start: string;
-  end: string;
-  metrics: Metrics | null;
-}
-
-export interface RunDetail extends Omit<RunSummary, "symbols"> {
-  symbols: string[];
-  breakdown: Record<"symbol" | "kind" | "side" | "reason" | "retested" | "month", BreakdownRow[]> | null;
-  equity: [string, number, number, number][] | null; // date, day P&L, cumulative, trades
-}
-
-export interface Trade {
-  seq: number;
-  symbol: string;
-  day: string;
-  kind: "breakout" | "reversal";
-  side: number;
-  entry_ts: string;
-  entry: number;
-  stop: number;
-  target: number | null;
-  exit_ts: string;
-  exit: number;
-  reason: "target" | "stop" | "reversal" | "eod";
-  retested: boolean;
-  qty: number;
-  pnl: number;
-  pnl_pct: number;
-  r_multiple: number;
-  range_high: number;
-  range_low: number;
-}
-
-export interface SweepSummary {
-  id: number;
-  created_at: string;
-  finished_at: string | null;
-  name: string | null;
-  status: "running" | "done" | "error";
-  error: string | null;
-  symbols: number;
-  start: string;
-  end: string;
-  split: string | null;
-  total: number;
-  done: number;
-  combos: number;
-}
-
-export interface SweepResult {
-  combo: number;
-  params: Params;
-  is: Metrics;
-  oos: Metrics | Record<string, never>;
-  all: Metrics;
-  score: number | null;
-}
-
-export interface SweepDetail extends Omit<SweepSummary, "symbols" | "combos"> {
-  base: Params;
-  grid: Record<string, unknown[]>;
-  symbols: string[];
-  results: SweepResult[];
-}
-
-export const del = <T,>(path: string) => api<T>(path, { method: "DELETE" });
