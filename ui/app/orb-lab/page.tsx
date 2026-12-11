@@ -14,6 +14,7 @@ import {
   MetricsTable, REGIME_LABEL, SETUP_LABEL, SETUPS, barTime, missing, pointNote, sessionStart, pctv, pf, share, shortTicker, signed, toneOf, yesNo,
 } from "@/components/orb2-shared";
 import OrbManual, { type ManualPreset } from "@/components/OrbManual";
+import SectorLab from "@/components/SectorLab";
 
 /** Hand an optimised configuration to the "Backtest my settings" tab. */
 type UseSettings = (symbol: string, setup: "breakout" | "reversal", config: Record<string, number>, source: string) => void;
@@ -48,7 +49,7 @@ export default function OrbLabPage() {
   const [busy, setBusy] = useState(false);
 
   const [linkStock, setLinkStock] = useState<string | null>(null);
-  const [tab, setTab] = useState<"optimise" | "manual">("optimise");
+  const [tab, setTab] = useState<"optimise" | "manual" | "sector">("optimise");
   const [preset, setPreset] = useState<ManualPreset | null>(null);
   const loadSettings: UseSettings = (sym, setup, config, source) => {
     if (!("sl_pct" in config)) { // studies run before stops/targets/distances became % of price
@@ -70,6 +71,7 @@ export default function OrbLabPage() {
     if (sid) setStudyId(sid);
     setLinkStock(q.get("stock"));
     if (q.get("tab") === "manual") setTab("manual");
+    if (q.get("tab") === "sector") setTab("sector");
   }, []);
   useEffect(() => { // open the newest study by default
     if (studyId === null && rows.length) setStudyId(rows[0].id);
@@ -108,18 +110,20 @@ export default function OrbLabPage() {
     <>
       <div className="page-head">
         <div>
-          <h1>ORB Lab · {tab === "optimise" ? "per-stock optimisation" : "backtest my settings"}</h1>
+          <h1>ORB Lab · {tab === "optimise" ? "per-stock optimisation" : tab === "manual" ? "backtest my settings" : "sector lab"}</h1>
           <p>
             {tab === "optimise"
               ? "Finds the best opening-range breakout and failed-breakout reversal rules for each stock on its own, checks them with walk-forward tests, then measures them on the last months that the optimiser never saw."
-              : "Run your own breakout / reversal settings on one stock over all its stored history (or a period you choose). No optimisation, no hold-out months."}
-            {" "}Results are in price points and R, with no brokerage.
+              : tab === "manual" ? "Run your own breakout / reversal settings on one stock over all its stored history (or a period you choose). No optimisation, no hold-out months."
+                : "Optimise every stock of a sector, then run each stock's settings unchanged on all the other stocks to find settings that hold up across the sector."}
+            {tab === "sector" ? " Results are after brokerage, taxes and slippage." : " Results are in price points and R, with no brokerage."}
           </p>
         </div>
         <div className="actions">
           <div className="seg">
             <button className={tab === "optimise" ? "on" : ""} onClick={() => setTab("optimise")}>Optimise</button>
             <button className={tab === "manual" ? "on" : ""} onClick={() => setTab("manual")}>Backtest my settings</button>
+            <button className={tab === "sector" ? "on" : ""} onClick={() => setTab("sector")}>Sector lab</button>
           </div>
         </div>
       </div>
@@ -128,7 +132,13 @@ export default function OrbLabPage() {
         <OrbManual stocks={m.stocks} preset={preset} defaultRisk={m.settings.risk_amount} />
       </div>
 
-      <div className="bt" style={tab === "manual" ? { display: "none" } : undefined}>
+      {tab === "sector" && (
+        <SectorLab stocks={m.stocks} busy={m.busy} defaultVerifyMonths={m.settings.verify_months}
+          onChanged={() => { meta.reload(); studies.reload(); }}
+          onOpenReport={(sid, sym) => { setStudyId(sid); setLinkStock(sym); setTab("optimise"); window.scrollTo({ top: 0 }); }} />
+      )}
+
+      <div className="bt" style={tab !== "optimise" ? { display: "none" } : undefined}>
         <aside className="card bt-form">
           <h2>Optimise</h2>
           <div className="seg" style={{ marginBottom: 8 }}>

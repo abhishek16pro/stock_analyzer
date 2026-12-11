@@ -49,12 +49,14 @@ def valid(c: dict) -> bool:
     return True
 
 
-def simulate(b: Bars, f: Features, combos: list[dict], record: bool = False, regime_kw: dict | None = None):
+def simulate(b: Bars, f: Features, combos: list[dict], record: bool = False, regime_kw: dict | None = None,
+             cost_pct: float = 0.0):
+    """cost_pct: round-trip trading costs as % of the entry price, taken off every trade (0 = none)."""
     with np.errstate(invalid="ignore"):
-        return _simulate(b, f, combos, record, regime_kw)
+        return _simulate(b, f, combos, record, regime_kw, cost_pct)
 
 
-def _simulate(b, f, combos, record, regime_kw):
+def _simulate(b, f, combos, record, regime_kw, cost_pct=0.0):
     C, D = len(combos), len(b.days)
     P = params_array(combos, KEYS)
     orm = P["or_min"][:, 0].astype(int)
@@ -64,7 +66,7 @@ def _simulate(b, f, combos, record, regime_kw):
     SQUARE_OFF = b.session.square_off
     up_lv, dn_lv = H * (1 + P["buf_pct"] / 100), L * (1 - P["buf_pct"] / 100)
     ok_day = f.valid_day[None, :] & np.isfinite(H) & np.isfinite(L) & (H > L)
-    book = Book(C, D, P, record)
+    book = Book(C, D, P, record, cost_pct)
     reg = rg.classify(f.er, f.volr, **(regime_kw or {})) if record else None
 
     phase = np.zeros((C, D), np.int8)          # 0 idle, 1 waiting confirmations, 2 waiting pullback

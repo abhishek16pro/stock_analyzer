@@ -312,3 +312,88 @@ The day is almost 15 hours long, so an optimisation takes about **10 minutes** p
 - Volume in the evening (US hours) is usually much higher than in the morning. The morning range and the 18:30 range can behave very differently, so test both.
 - Gold and silver move a lot in rupees: a 0.5 % stop on gold at 1,40,000 is 700 points = ₹70,000 per lot. Check the ₹ per lot before judging a result.
 - Data arrives once a day: after the 23:30/23:55 close, the full evening is downloaded the next morning (around 08:30).
+
+## 10. Sector lab
+
+**What it answers:** "Do the settings that worked on one stock also work on similar stocks?" If they do, the edge is more likely to be real than a lucky fit to one chart.
+
+### 10.1 Steps
+
+1. **Create a sector.** Give it a name and tick its stocks (only stocks with 1-minute data are listed). NSE stocks and MCX commodities cannot be mixed, because their trading hours differ.
+2. **Set the costs** and press **Run**. For each stock, the lab:
+   - optimises that stock on its own, exactly as the Optimise tab does, but with costs;
+   - takes the chosen breakout, reversal and combined settings and **freezes** them;
+   - runs those frozen settings on every other stock of the sector, without changing anything.
+3. **Read the ranking.** Every (stock tuned on, setup) pair is one configuration. With 10 stocks there are 30 configurations, each tested on 9 other stocks.
+
+### 10.2 Periods
+
+All stocks use the **same dates**: the period every one of them has 1-minute data for. The last few months (default 3) are the **unseen months**. They are never used to choose settings.
+
+| Period | On the stock it was tuned on | On the other stocks |
+|---|---|---|
+| Tuning months | in-sample (the optimiser saw these days) | same dates, different stock |
+| Unseen months | out-of-sample in time | out-of-sample in time and in stock: the hardest test |
+| Whole window | both | both |
+
+### 10.3 Costs
+
+Each trade pays a round trip: one buy and one sell.
+
+| Item | Default | Notes |
+|---|---|---|
+| Brokerage | lower of ₹20 and 0.03% per order | ×2 orders |
+| STT (NSE intraday) / CTT (MCX) | 0.025% / 0.01% | sell side |
+| Exchange charges | 0.00297% (NSE) / 0.0021% (MCX) | per side |
+| SEBI fee | 0.0001% | per side |
+| Stamp duty | 0.003% (NSE) / 0.002% (MCX) | buy side |
+| GST | 18% | on brokerage + exchange + SEBI |
+| Slippage | 0.02% | per side; your estimate of a worse fill |
+
+With the defaults and ₹1,00,000 per trade, NSE costs are about **0.12% per round trip (~₹122)**. A setup that makes 0.1% per trade before costs loses money after them. The same cost is taken off every trade during the optimisation too, so the optimiser does not pick settings that only work for free.
+
+### 10.4 Numbers in the sector report
+
+| Number | Meaning |
+|---|---|
+| Return | Sum of each trade's return after costs, as a % of the capital per trade (no compounding). |
+| Net ₹ | Return × capital per trade. |
+| Profitable on | Number of *other* stocks where the configuration made money, counting only stocks with at least 10 trades. The stock it was tuned on is never counted. |
+| Median / avg return | Median and average across the other stocks. The median is not moved by one lucky stock. |
+| Spread | How much the return differs from stock to stock (standard deviation). Small is better. |
+| Worst DD | Largest drawdown on any one of the other stocks. |
+| Return / DD | Return divided by maximum drawdown, median across the other stocks. |
+| In-sample | Result on the stock it was tuned on, in the tuning months. Expect this to look better than the rest. |
+
+### 10.5 Ratings and order
+
+| Rating | Profitable on the other stocks (whole window) | Profitable in the unseen months | Median return |
+|---|---|---|---|
+| Strong | ≥ 75% | ≥ 60% | > 0 |
+| Good | ≥ 60% | ≥ 50% | > 0 |
+| Moderate | ≥ 40% | any | any |
+| Weak | below that | | |
+
+Within a rating, configurations are ordered by:
+
+1. share of the other stocks that are profitable;
+2. median return / drawdown;
+3. median return.
+
+Net profit is never used: one stock with a huge win should not outrank settings that make a little on most stocks.
+
+### 10.6 The matrix
+
+- **Rows** are the stock the settings were tuned on; **columns** are the stock they were run on.
+- **Colour:** green is profit after costs and red is loss; a stronger colour means a bigger result. Every cell also shows its number.
+- **Outline:** the dashed diagonal is each stock's own result.
+- **Grey italics:** fewer than 10 trades.
+- **Click a cell** to see every trade of that run, with the trade chart.
+
+### 10.7 Things to keep in mind
+
+- **Survivorship.** A sector holds the stocks you put in it *today*. Stocks that left the sector or were delisted are not tested, which flatters results a little.
+- **Small samples.** With one year of data, the unseen months hold about 60 sessions and often only 10–30 trades per stock. Treat a single Strong rating as a candidate to watch, not a proof.
+- **Optimisation still happens per stock.** Only the validation is frozen. To trade a sector with one setting, pick a high-ranked configuration and check its matrix row. Mostly green, including the unseen months, is what you want.
+- **Normal studies are unchanged.** The Optimise and Backtest my settings tabs still report points and R with no brokerage.
+

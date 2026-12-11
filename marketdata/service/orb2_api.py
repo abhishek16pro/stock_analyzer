@@ -12,7 +12,9 @@ from flask import Blueprint, abort, jsonify, request
 
 from ..backtest import data
 from ..backtest.orb2 import manual
+from ..backtest.orb2 import costs as cst
 from ..backtest.orb2 import optimize as op
+from ..backtest.orb2 import sector as sec
 from ..backtest.orb2.study import StudyManager
 from ..backtest.orb2.study import clean as op_clean
 from ..backtest.runner import resolve_symbols
@@ -245,3 +247,208 @@ def delete_study(sid: int):
     from ..backtest.orb2.study import RECORD_DIR
     shutil.rmtree(RECORD_DIR / f"study_{sid}", ignore_errors=True)
     return jsonify(deleted=n)
+
+
+# ------------------------------------------------------------------ sectors (user-defined stock groups)
+
+def _sector_row(r) -> dict:
+    return {"id": r[0], "name": r[1], "symbols": list(r[2] or []), "created_at": _iso(r[3]), "updated_at": _iso(r[4])}
+
+
+def _sector_input(b: dict, conn) -> tuple[str, list[str]]:
+    name = str(b.get("name") or "").strip()[:80]
+    if not name:
+        raise ValueError("give the sector a name")
+    syms = b.get("symbols")
+    if not isinstance(syms, list) or not all(isinstance(x, str) for x in syms):
+        raise ValueError("symbols must be a list")
+    syms = list(dict.fromkeys(x.strip() for x in syms if x.strip()))
+    if len(syms) > 60:
+        raise ValueError("at most 60 stocks per sector")
+    if syms:
+        known = {r[0]: r[1] for r in conn.execute(
+            "SELECT symbol, exchange FROM instruments WHERE symbol = ANY(%s)", (syms,)).fetchall()}
+        unknown = [x for x in syms if x not in known]
+        if unknown:
+            raise ValueError("unknown symbols: " + ", ".join(unknown))
+        if len({known[x] or session_for(x).name for x in syms}) > 1:
+            raise ValueError("a sector cannot mix NSE stocks and MCX commodities (different trading hours)")
+    return name, syms
+
+
+@bp.get("/sectors")
+def list_sectors():
+    with pg.connect() as conn:
+        rows = conn.execute("SELECT id, name, symbols, created_at, updated_at FROM sectors ORDER BY name").fetchall()
+    return jsonify(rows=[_sector_row(r) for r in rows])
+
+
+@bp.post("/sectors")
+def create_sector():
+    b = request.get_json(silent=True) or {}
+    with pg.connect() as conn:
+        try:
+            name, syms = _sector_input(b, conn)
+        except ValueError as exc:
+            abort(400, description=str(exc))
+        if conn.execute("SELECT 1 FROM sectors WHERE lower(name) = lower(%s)", (name,)).fetchone():
+            abort(409, description=f"a sector named {name!r} already exists")
+        r = conn.execute("INSERT INTO sectors (name, symbols) VALUES (%s, %s)"
+                         " RETURNING id, name, symbols, created_at, updated_at", (name, syms)).fetchone()
+        conn.commit()
+    return jsonify(_sector_row(r))
+
+
+@bp.put("/sectors/<int:sector_id>")
+def update_sector(sector_id: int):
+    b = request.get_json(silent=True) or {}
+    with pg.connect() as conn:
+        try:
+            name, syms = _sector_input(b, conn)
+        except ValueError as exc:
+            abort(400, description=str(exc))
+        if conn.execute("SELECT 1 FROM sectors WHERE lower(name) = lower(%s) AND id <> %s", (name, sector_id)).fetchone():
+            abort(409, description=f"a sector named {name!r} already exists")
+        r = conn.execute("UPDATE sectors SET name = %s, symbols = %s, updated_at = now() WHERE id = %s"
+                         " RETURNING id, name, symbols, created_at, updated_at", (name, syms, sector_id)).fetchone()
+        conn.commit()
+    if not r:
+        abort(404, description="sector not found")
+    return jsonify(_sector_row(r))
+
+
+@bp.delete("/sectors/<int:sector_id>")
+def delete_sector(sector_id: int):
+    """Deletes the sector only; its finished studies stay (they keep the sector's name)."""
+    with pg.connect() as conn:
+        n = conn.execute("DELETE FROM sectors WHERE id = %s", (sector_id,)).rowcount
+        conn.commit()
+    return jsonify(deleted=n)
+
+
+@bp.post("/costs")
+def cost_preview():
+    """Round-trip cost of one trade for the given cost settings. Body: {exchange?, capital?, brokerage_per_order?,
+    brokerage_pct?, slippage_pct?}."""
+    b = request.get_json(silent=True) or {}
+    try:
+        c = cst.clean(b)
+    except ValueError as exc:
+        abort(400, description=str(exc))
+    return jsonify(settings=c, NSE=cst.breakdown(c, "NSE"), MCX=cst.breakdown(c, "MCX"), defaults=cst.DEFAULTS)
+
+
+# ------------------------------------------------------------------ sector studies
+
+@bp.post("/sector-studies")
+def create_sector_study():
+    """Optimise every stock of a sector and test each stock's settings on all the others.
+    Body: {sector_id, verify_months?, costs?: {capital, brokerage_per_order, brokerage_pct, slippage_pct}}."""
+    b = request.get_json(silent=True) or {}
+    try:
+        verify_months = int(b.get("verify_months") or op.SETTINGS["verify_months"])
+        if not 1 <= verify_months <= 12:
+            raise ValueError("verify_months must be between 1 and 12")
+        c = cst.clean(b.get("costs") or {})
+    except (TypeError, ValueError) as exc:
+        abort(400, description=str(exc))
+    with pg.connect() as conn:
+        row = conn.execute("SELECT id, name, symbols FROM sectors WHERE id = %s", (b.get("sector_id"),)).fetchone()
+        if not row:
+            abort(404, description="sector not found")
+        sector_id, name, symbols = row[0], row[1], list(row[2] or [])
+        if len(symbols) < 2:
+            abort(400, description="add at least 2 stocks to the sector")
+        try:
+            dates = sec.common_window(conn, symbols, verify_months)
+        except ValueError as exc:
+            abort(400, description=str(exc))
+    mgr = _mgr()
+    if mgr.active is not None:
+        abort(409, description=f"Study #{mgr.active} is still running; wait for it or cancel it.")
+    exchange = session_for(symbols[0]).name
+    breakdown = cst.breakdown(c, exchange)
+    settings = {"verify_months": verify_months, "cost_pct": breakdown["round_trip_pct"],
+                "window": {k: dates[k] for k in ("start", "end", "verify_start")},
+                "costs": c, "sector": {"id": sector_id, "name": name, "symbols": symbols}}
+    sid = mgr.submit(symbols, name=f"Sector: {name}", settings=settings,
+                     sector={"id": sector_id, "name": name, "dates": dates, "costs": {**c, "breakdown": breakdown}})
+    return jsonify(id=sid, symbols=len(symbols), dates=dates, cost=breakdown)
+
+
+@bp.get("/sector-studies")
+def list_sector_studies():
+    with pg.connect() as conn:
+        rows = conn.execute(
+            "SELECT s.id, x.sector_name, x.sector_id, s.created_at, s.finished_at, s.status, s.symbols, s.progress,"
+            " s.error, x.dates, x.costs->'breakdown'->'round_trip_pct', x.ranking IS NOT NULL"
+            " FROM orb2_sector_studies x JOIN orb2_studies s ON s.id = x.study_id ORDER BY s.id DESC LIMIT 100").fetchall()
+    keys = ("id", "sector", "sector_id", "created_at", "finished_at", "status", "symbols", "progress", "error",
+            "dates", "cost_pct", "ranked")
+    return jsonify(rows=[{k: _iso(v) for k, v in zip(keys, r)} for r in rows])
+
+
+@bp.get("/sector-studies/<int:sid>")
+def get_sector_study(sid: int):
+    """Everything the sector report needs: ranking, the stock x stock results of every configuration, each
+    configuration in words and each stock's own optimisation summary."""
+    with pg.connect() as conn:
+        row = conn.execute(
+            "SELECT s.id, x.sector_name, x.sector_id, s.created_at, s.finished_at, s.status, s.symbols, s.progress,"
+            " s.error, x.dates, x.costs, x.ranking, s.settings, s.code_version"
+            " FROM orb2_sector_studies x JOIN orb2_studies s ON s.id = x.study_id WHERE s.id = %s", (sid,)).fetchone()
+        if not row:
+            abort(404, description="sector study not found")
+        results = conn.execute("SELECT primary_symbol, configs, validation FROM orb2_sector_results"
+                               " WHERE study_id = %s", (sid,)).fetchall()
+        reps = conn.execute(
+            "SELECT r.symbol, r.status, r.report->'setups'->'breakout'->'parameters',"
+            " r.report->'setups'->'reversal'->'parameters', r.summary, r.report->>'error'"
+            " FROM orb2_reports r WHERE r.study_id = %s", (sid,)).fetchall()
+        names = dict(conn.execute("SELECT symbol, ticker FROM instruments WHERE symbol = ANY(%s)", (row[6],)).fetchall())
+    keys = ("id", "sector", "sector_id", "created_at", "finished_at", "status", "symbols", "progress", "error",
+            "dates", "costs", "ranking", "settings", "code_version")
+    out = {k: _iso(v) for k, v in zip(keys, row)}
+    out["settings"] = {k: v for k, v in (out["settings"] or {}).items() if k in ("verify_months", "wf_folds", "min_trades")}
+    out["tickers"] = {s: names.get(s) or s.split(":")[-1] for s in out["symbols"]}
+    out["results"] = {p: {"configs": c, "validation": v} for p, c, v in results}
+    out["primaries"] = {s: {"status": st, "parameters": {"breakout": pb, "reversal": pr}, "summary": sm, "error": err}
+                        for s, st, pb, pr, sm, err in reps}
+    if out["ranking"] is None and out["results"]:      # still running / cancelled: rank what is there
+        out["ranking"] = op_clean(sec.rank({p: {"validation": r["validation"]} for p, r in out["results"].items()},
+                                           out["symbols"]))
+        out["ranking_partial"] = True
+    out["rules"] = {"min_trades": sec.MIN_TRADES,
+                    "ratings": [{"name": n, "profitable_share": a, "verification_share": v, "median_positive": m}
+                                for n, a, v, m in sec.RATINGS]}
+    return jsonify(out)
+
+
+@bp.post("/sector-studies/<int:sid>/backtest")
+def sector_backtest(sid: int):
+    """One stock run with one stock's frozen configuration of a sector study, in full detail (trades, months,
+    equity), over the study's common window and with its costs. Body: {primary, symbol}."""
+    b = request.get_json(silent=True) or {}
+    with pg.connect() as conn:
+        row = conn.execute("SELECT x.dates, x.costs FROM orb2_sector_studies x WHERE x.study_id = %s",
+                           (sid,)).fetchone()
+        if not row:
+            abort(404, description="sector study not found")
+        res = conn.execute("SELECT configs FROM orb2_sector_results WHERE study_id = %s AND primary_symbol = %s",
+                           (sid, b.get("primary"))).fetchone()
+    if not res or not res[0]:
+        abort(404, description="no optimised settings for this stock in this study")
+    dates, costs = row
+    symbol = b.get("symbol")
+    if not isinstance(symbol, str) or not symbol:
+        abort(400, description="symbol is required")
+    try:
+        out = manual.run(symbol, res[0], op.SETTINGS["risk_amount"], date.fromisoformat(dates["start"]),
+                         date.fromisoformat(dates["end"]), cost_pct=costs["breakdown"]["round_trip_pct"],
+                         capital=costs["capital"], split=date.fromisoformat(dates["verify_start"]))
+    except ValueError as exc:
+        abort(400, description=str(exc))
+    out["verify_start"] = dates["verify_start"]
+    out["primary"] = b.get("primary")
+    return jsonify(op_clean(out))
+

@@ -150,6 +150,15 @@ Position size does not change points, R or win rate. Reports show ₹ at a fixed
 
 **Backtest my settings** (second tab in ORB Lab, `marketdata/backtest/orb2/manual.py`, `POST /api/orb2/manual`): run your own breakout / reversal values on one stock over all stored history or a date range, with no optimisation and no hold-out months. Same engine and statistics as the optimiser (an optimised configuration re-run here reproduces the study's trades exactly). **Use these settings** in an optimiser report copies that stock's chosen values into the form.
 
+**Sector lab** (third tab, `sector.py`, `costs.py`): you define sectors (named groups of stocks, table `sectors`). A sector study optimises every stock of the sector exactly like a normal study, then runs each stock's frozen breakout / reversal / combined configuration unchanged on every other stock of the sector, with nothing re-optimised. Differences from a normal study:
+
+- **One common window.** The dates every stock has 1-minute data for, with one shared start for the unseen months, so all stocks are measured over the same days.
+- **Costs on every trade.** Brokerage (lower of ₹ cap and % per order), statutory STT/CTT, exchange, SEBI and stamp charges, GST, and slippage are charged in the optimisation as well as in the validation.
+- **Money view.** Every trade is sized to the same capital; return % = net points / entry.
+- **Ranking by consistency.** The rank is based on the share of the *other* stocks that are profitable (at least 10 trades), over the whole window and in the unseen months, then on median return / drawdown. It is never based on net profit. Ratings run Strong / Good / Moderate / Weak.
+
+API: `GET/POST /api/orb2/sectors`, `PUT/DELETE /api/orb2/sectors/<id>`, `POST /api/orb2/costs` (preview), `POST/GET /api/orb2/sector-studies`, `GET /api/orb2/sector-studies/<id>`, `POST /api/orb2/sector-studies/<id>/backtest` (one stock with another stock's settings, every trade). Tables `orb2_sector_studies` and `orb2_sector_results`. Normal per-stock studies stay cost-free, as before.
+
 Every parameter and report number in plain words: [ORB_LAB_PARAMETERS.md](ORB_LAB_PARAMETERS.md).
 
 Tests: `python -m unittest discover -s tests`.
@@ -220,6 +229,7 @@ index_members(index_name, symbol)           -- NIFTY 50 / NEXT 50 / BANK constit
 backtest_runs, backtest_trades              -- single backtests and every simulated trade
 backtest_sweeps, backtest_sweep_results     -- optimisation grids and per-combination IS/OOS metrics
 orb2_studies, orb2_reports, orb2_trades     -- ORB Lab studies, per-stock reports and the trades of the final picks
+sectors, orb2_sector_studies, orb2_sector_results  -- Sector lab: stock groups, sector study window/costs/ranking, cross-stock results
 contract_rolls(root, day, label, contract, prev_close, event)  -- MCX continuous series: source contract per day
 ```
 

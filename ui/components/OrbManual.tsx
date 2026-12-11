@@ -7,7 +7,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import {
   api, post,
   type Orb2ManualField, type Orb2ManualResult, type Orb2ManualSchema, type Orb2ManualSetup, type Orb2Metrics,
-  type Orb2ParamValue, type Orb2Setup,
+  type Orb2ParamValue, type Orb2Setup, type SectorMoney, type SectorPeriod,
 } from "@/lib/api";
 import { int, num } from "@/lib/format";
 import { useToast } from "@/components/Toast";
@@ -247,7 +247,50 @@ function ParamField({ f, value, unit, changed, onChange }: {
 
 // ------------------------------------------------------------------ results
 
-function ManualResults({ res, view, setView }: { res: Orb2ManualResult; view: Orb2Setup; setView: (s: Orb2Setup) => void }) {
+const PERIOD_LABEL: Record<SectorPeriod, string> = { full: "Whole window", optimisation: "Tuning months", verification: "Unseen months" };
+
+/** Sector lab: every trade sized to the same capital, after brokerage, taxes and slippage. */
+function MoneyTiles({ m, capital, cost }: { m: Partial<Record<SectorPeriod, SectorMoney>>; capital?: number | null; cost?: number }) {
+  const periods = (["full", "optimisation", "verification"] as SectorPeriod[]).filter((k) => m[k]);
+  return (
+    <div style={{ marginTop: 12 }}>
+      <div className="table-wrap">
+        <table>
+          <thead>
+            <tr><th>After costs</th><th className="num">Trades</th><th className="num">Win %</th><th className="num">Return</th><th className="num">Net ₹</th>
+              <th className="num">Avg / trade</th><th className="num">PF</th><th className="num">Max DD</th><th className="num">Return / DD</th></tr>
+          </thead>
+          <tbody>
+            {periods.map((k) => {
+              const x = m[k]!;
+              return (
+                <tr key={k}>
+                  <td>{PERIOD_LABEL[k]}</td><td className="num">{int(x.trades)}</td>
+                  <td className="num">{x.trades ? num(x.win_rate) : "–"}</td>
+                  <td className={`num ${toneOf(x.roi_pct)}`}>{x.trades ? `${signed(x.roi_pct)}%` : "–"}</td>
+                  <td className={`num ${toneOf(x.net_profit)}`}>{x.trades ? `₹${int(x.net_profit)}` : "–"}</td>
+                  <td className={`num ${toneOf(x.avg_ret_pct)}`}>{x.trades ? `${signed(x.avg_ret_pct, 3)}%` : "–"}</td>
+                  <td className="num">{x.trades ? pf(x.profit_factor) : "–"}</td>
+                  <td className="num">{x.trades ? `${num(x.max_dd_pct)}%` : "–"}</td>
+                  <td className={`num ${toneOf(x.ret_dd)}`}>{x.trades ? num(x.ret_dd) : "–"}</td>
+                </tr>
+              );
+            })}
+          </tbody>
+        </table>
+      </div>
+      <div className="sub">
+        Every trade sized to ₹{int(capital)}; {num(cost)}% round-trip brokerage, taxes and slippage taken off each trade.
+        Return = sum of per-trade returns on that capital (no compounding).
+      </div>
+    </div>
+  );
+}
+
+/** Results of one run (also used by the Sector lab for one stock with another stock's settings). */
+export function ManualResults({ res, view, setView, title, note }: {
+  res: Orb2ManualResult; view: Orb2Setup; setView: (s: Orb2Setup) => void; title?: string; note?: string;
+}) {
   const avail = SETUPS.filter((k) => res.results[k]);
   const r = res.results[view] ?? res.results[avail[0]]!;
   const s = r.summary;
@@ -276,7 +319,7 @@ function ManualResults({ res, view, setView }: { res: Orb2ManualResult; view: Or
     <>
       <div className="card" style={{ marginTop: 0 }}>
         <h2>
-          {shortTicker(res.symbol)} · my settings
+          {title ?? `${shortTicker(res.symbol)} · my settings`}
           <span className="right row">
             <span className="muted">
               {d.first} → {d.last} · {d.sessions} sessions · typical day range ~{d.median_atr_pct != null ? `${num(d.median_atr_pct)}%` : "–"}
@@ -293,9 +336,10 @@ function ManualResults({ res, view, setView }: { res: Orb2ManualResult; view: Or
             {tiles.map(([l, v, sub]) => <div key={l} className="kpi"><div className="l">{l}</div><div className="v">{v}</div><div className="s">{sub}</div></div>)}
           </div>
         )}
-        <div className="sub">
+        {note ? <div className="sub">{note}</div> : <div className="sub">
           Whole period, no hold-out: these numbers are in-sample if you tuned the settings on this same data. Points are {d.point_value ? "price points (× the ₹ per point for one lot)" : "per share"}, before brokerage.
-        </div>
+        </div>}
+        {r.money && <MoneyTiles m={r.money} capital={res.capital} cost={res.cost_pct} />}
       </div>
 
       {r.rules && (

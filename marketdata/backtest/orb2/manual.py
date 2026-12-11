@@ -342,9 +342,12 @@ def day_chart(symbol: str, day: date) -> dict:
 
 
 def run(symbol: str, configs: dict[str, dict], risk_amount: float = 1000.0,
-        start: date | None = None, end: date | None = None) -> dict:
+        start: date | None = None, end: date | None = None, cost_pct: float = 0.0,
+        capital: float | None = None, split: date | None = None) -> dict:
     """configs: {"breakout": cleaned cfg, "reversal": cleaned cfg} (one or both; cleaned with the symbol's session).
-    Both -> also "combined"."""
+    Both -> also "combined". cost_pct: round-trip costs taken off every trade (sector studies); capital adds the
+    money view (return %, Rs, after costs) per setup: {"full"}, plus {"optimisation", "verification"} before / from
+    `split` when given."""
     t0 = time.time()
     # Simulate on the full history so ATR / averages for the first days of a date range use the days before it,
     # then keep only the sessions inside [start, end].
@@ -363,7 +366,7 @@ def run(symbol: str, configs: dict[str, dict], risk_amount: float = 1000.0,
     rk = op.SETTINGS["regime"]
     store = {}
     for name, cfg in configs.items():
-        t = op.run_trades(name, b, f, cfg, rk)
+        t = op.run_trades(name, b, f, cfg, rk, cost_pct)
         if t:
             keep = in_range[t["day"]]
             t = {k: v[keep] for k, v in t.items()}
@@ -379,6 +382,13 @@ def run(symbol: str, configs: dict[str, dict], risk_amount: float = 1000.0,
             "equity": _equity(t),
             "trades": _trades_out(t, name, ses),
         }
+        if capital:
+            from .sector import money
+            m = {"full": money(t or None, None, capital)}
+            if split is not None and t:
+                ver = t["date"] >= data.date_to_ordinal(split)
+                m["optimisation"], m["verification"] = money(t, ~ver, capital), money(t, ver, capital)
+            results[name]["money"] = m
         if name in configs:
             results[name]["rules"] = op.describe(name, configs[name], ses, float(b.avg_price))
             results[name]["config"] = {fd["key"]: _public_value(fd, configs[name][fd["key"]], ses)
@@ -394,6 +404,7 @@ def run(symbol: str, configs: dict[str, dict], risk_amount: float = 1000.0,
                  "avg_price": round(float(b.avg_price), 2), "session": ses.public(),
                  "point_value": op._point_value(symbol)},
         "risk_amount": risk_amount,
+        "cost_pct": cost_pct, "capital": capital,
         "results": results,
         "runtime_sec": round(time.time() - t0, 2),
     }

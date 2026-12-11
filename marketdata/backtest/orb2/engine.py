@@ -18,7 +18,8 @@ Every distance is a percentage of price (no ATR): target `tgt_pct` and partial l
 entry price; the trailing stop sits `trail_pct` % behind the best price once the trade is `trail_after_pct` %
 in profit. The stop itself comes from the setup (sl_pct % from entry).
 Results are in price points per share and in R (multiples of the initial risk = entry-to-stop distance).
-No brokerage.
+Costs: `cost_pct` (round-trip brokerage + taxes + slippage, % of the entry price; orb2/costs.py) is taken off
+every trade's points when set (sector studies). 0 = no costs (per-stock studies, "Backtest my settings").
 """
 from __future__ import annotations
 
@@ -33,9 +34,10 @@ AGG = ("n", "wins", "pts", "gross_win", "gross_loss", "r")   # per (combination,
 
 
 class Book:
-    def __init__(self, C: int, D: int, P: dict, record: bool = False):
+    def __init__(self, C: int, D: int, P: dict, record: bool = False, cost_pct: float = 0.0):
         sh = (C, D)
         self.P = P
+        self.cost_pct = float(cost_pct or 0.0)
         self.pos = np.zeros(sh, np.int8)
         self.ent = np.full(sh, np.nan)
         self.stop = np.full(sh, np.nan)
@@ -142,6 +144,8 @@ class Book:
         px = np.broadcast_to(px, m.shape)
         full = (px - self.ent) * s
         pts = np.where(self.part_done, f * (self.part_px - self.ent) * s + (1 - f) * full, full)
+        if self.cost_pct:
+            pts = pts - self.ent * self.cost_pct / 100
         pts = np.where(m, pts, 0.0)
         r = np.where(m, pts / np.where(m, self.risk, 1.0), 0.0)
         a = self.agg

@@ -43,6 +43,7 @@ SETTINGS = {
     "risk_amount": 1000.0,                 # Rs risked per trade, for the rupee view only
     "regime": dict(rg.DEFAULTS),
     "regime_filter_min_trades": 8,
+    "cost_pct": 0.0,                       # round-trip costs, % of entry (sector studies set it; orb2/costs.py)
 }
 
 
@@ -140,17 +141,17 @@ def stable_score(raw: np.ndarray, nbs: list[list[int]]) -> np.ndarray:
 SETUPS = {"breakout": bo, "reversal": rv}
 
 
-def run_aggs(setup: str, b, f, combos: list[dict], batch: int) -> np.ndarray:
+def run_aggs(setup: str, b, f, combos: list[dict], batch: int, cost_pct: float = 0.0) -> np.ndarray:
     mod = SETUPS[setup]
     out = np.zeros((len(AGG), len(combos), len(b.days)))
     for i in range(0, len(combos), batch):
-        book = mod.simulate(b, f, combos[i:i + batch])
+        book = mod.simulate(b, f, combos[i:i + batch], cost_pct=cost_pct)
         out[:, i:i + batch] = book.agg
     return out
 
 
-def run_trades(setup: str, b, f, combo: dict, regime_kw: dict) -> dict:
-    book = SETUPS[setup].simulate(b, f, [combo], record=True, regime_kw=regime_kw)
+def run_trades(setup: str, b, f, combo: dict, regime_kw: dict, cost_pct: float = 0.0) -> dict:
+    book = SETUPS[setup].simulate(b, f, [combo], record=True, regime_kw=regime_kw, cost_pct=cost_pct)
     t = book.trade_table()
     if t:
         t["date"] = b.days[t["day"]]
@@ -161,10 +162,15 @@ def run_trades(setup: str, b, f, combo: dict, regime_kw: dict) -> dict:
 
 # ------------------------------------------------------------------ periods
 
-def periods(b, verify_months: int, folds: int):
-    last = data.ordinal_to_date(int(b.days[-1]))
+def verify_start(last: date, verify_months: int) -> date:
     y, m = divmod(last.year * 12 + last.month - 1 - verify_months, 12)
-    vstart = date(y, m + 1, min(last.day, 28))
+    return date(y, m + 1, min(last.day, 28))
+
+
+def periods(b, verify_months: int, folds: int, vstart: date | None = None):
+    """Optimisation / verification masks. `vstart` fixes the verification start (sector studies: the same date
+    for every stock); default = `verify_months` before the stock's last session."""
+    vstart = vstart or verify_start(data.ordinal_to_date(int(b.days[-1])), verify_months)
     v_ord = data.date_to_ordinal(vstart)
     opt = b.days < v_ord
     ver = b.days >= v_ord
@@ -202,7 +208,7 @@ def optimise_setup(setup: str, b, f, opt, fold_masks, s: dict, log) -> dict:
             break
         combos, coords = expand(bases, axes, mod.valid)
         t0 = time.time()
-        agg = run_aggs(setup, b, f, combos, s["batch"])
+        agg = run_aggs(setup, b, f, combos, s["batch"], s.get("cost_pct", 0.0))
         tested += len(combos)
         nbs = neighbour_lists(coords)
         base_of = np.array([c[0] for c in coords])
@@ -308,11 +314,15 @@ def optimise_stock(symbol: str, settings: dict | None = None, log=None) -> tuple
     s = {**SETTINGS, **(settings or {})}
     log = log or (lambda msg: None)
     t_start = time.time()
-    b = data.load(symbol)
+    # sector studies fix a common window and verification start for every stock (ISO dates in the settings)
+    win = s.get("window") or {}
+    d = lambda k: date.fromisoformat(win[k]) if win.get(k) else None  # noqa: E731
+    b = data.load(symbol, d("start"), d("end"))
     if len(b.days) < 60:
         return {"symbol": symbol, "status": "error", "error": f"only {len(b.days)} sessions of 1-minute data"}, {}
     f = features.compute(b)
-    opt, ver, fold_masks, vstart = periods(b, s["verify_months"], s["wf_folds"])
+    cost = s.get("cost_pct", 0.0)
+    opt, ver, fold_masks, vstart = periods(b, s["verify_months"], s["wf_folds"], d("verify_start"))
     atr_med = float(np.nanmedian(f.atr[opt & f.valid_day]))
     rk = s["regime"]
     report = {
@@ -326,7 +336,8 @@ def optimise_stock(symbol: str, settings: dict | None = None, log=None) -> tuple
                            for tr, te in fold_masks if te.any()],
                  "median_atr_pts": round(atr_med, 2), "avg_price": round(b.avg_price, 2),
                  "median_atr_pct": round(atr_med / b.avg_price * 100, 2) if b.avg_price else None,
-                 "session": b.session.public(), "point_value": _point_value(symbol)},
+                 "session": b.session.public(), "point_value": _point_value(symbol),
+                 "cost_pct": cost},
         "settings": {k: v for k, v in s.items() if k != "batch"},
         "setups": {},
     }
@@ -342,7 +353,7 @@ def optimise_stock(symbol: str, settings: dict | None = None, log=None) -> tuple
             entry["status"] = "no configuration met the minimum trade count"
             report["setups"][setup] = entry
             continue
-        tr = run_trades(setup, b, f, cfg, rk)
+        tr = run_trades(setup, b, f, cfg, rk, cost)
         store[setup] = tr
         entry.update(_period_block(tr, opt, ver, s))
         # walk-forward: each fold's own pick measured on its test window
@@ -352,7 +363,7 @@ def optimise_stock(symbol: str, settings: dict | None = None, log=None) -> tuple
             if not fc or not te.any():
                 wf_folds.append({"fold": i + 1, "trades": 0})
                 continue
-            ft = run_trades(setup, b, f, fc, rk)
+            ft = run_trades(setup, b, f, fc, rk, cost)
             m = te[ft["day"]] if ft else None
             if ft and m.any():
                 wf_parts.append({k: v[m] for k, v in ft.items()})

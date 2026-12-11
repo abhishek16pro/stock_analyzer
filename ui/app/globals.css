@@ -218,3 +218,19 @@ textarea.code { width: 100%; min-height: 180px; font: 12px/1.45 var(--mono); col
 tr.pick { cursor: pointer; }
 .mcx-tag { margin-left: 6px; font-size: 10px; font-weight: 600; letter-spacing: .04em; color: var(--warn); background: var(--warn-bg);
            border-radius: 4px; padding: 0 5px; align-self: center; }
+
+/* Sector lab */
+.sector-list { display: flex; flex-direction: column; gap: 4px; }
+.sector-item { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 6px 8px; border: 1px solid var(--line);
+  border-radius: 8px; cursor: pointer; }
+.sector-item:hover { background: var(--hover); }
+.sector-item.on { border-color: var(--accent); background: var(--accent-soft); }
+.sector-pick { max-height: 260px; overflow: auto; border: 1px solid var(--line); border-radius: 8px; padding: 4px 6px; }
+.sector-pick label { display: flex; align-items: center; gap: 6px; padding: 3px 2px; cursor: pointer; font-size: 13px; }
+.sector-pick label .name { max-width: 150px; white-space: nowrap; }
+.cost-box { border: 1px solid var(--line); border-radius: 8px; padding: 8px 10px; margin-top: 8px; font-size: 13px; display: flex; flex-direction: column; gap: 2px; }
+table.mx td.cell { cursor: pointer; min-width: 72px; border: 2px solid var(--card); border-radius: 4px; font-variant-numeric: tabular-nums; }
+table.mx td.cell:hover { outline: 2px solid var(--accent); outline-offset: -2px; }
+table.mx td.diag { outline: 2px dashed var(--muted); outline-offset: -3px; }
+table.mx td.thin { color: var(--muted); font-style: italic; }
+table.mx .mx-sub { font-size: 10px; color: var(--muted); }

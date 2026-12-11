@@ -225,3 +225,28 @@ CREATE TABLE IF NOT EXISTS contract_rolls (
     updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
     PRIMARY KEY (root, day)
 );
+
+-- Sectors (user-defined groups of stocks) and ORB Lab sector studies: each stock's optimised configuration
+-- tested unchanged on every other stock of the sector (marketdata/backtest/orb2/sector.py).
+CREATE TABLE IF NOT EXISTS sectors (
+    id         BIGSERIAL   PRIMARY KEY,
+    name       TEXT        NOT NULL UNIQUE,
+    symbols    TEXT[]      NOT NULL DEFAULT '{}',
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE TABLE IF NOT EXISTS orb2_sector_studies (
+    study_id    BIGINT PRIMARY KEY REFERENCES orb2_studies (id) ON DELETE CASCADE,   -- the per-stock optimisations
+    sector_id   BIGINT REFERENCES sectors (id) ON DELETE SET NULL,
+    sector_name TEXT   NOT NULL,                  -- as it was when the study ran
+    dates       JSONB  NOT NULL,                  -- common window + verification start for every stock
+    costs       JSONB  NOT NULL,                  -- cost settings and round-trip breakdown
+    ranking     JSONB                             -- configurations, most robust first (when finished)
+);
+CREATE TABLE IF NOT EXISTS orb2_sector_results (
+    study_id       BIGINT NOT NULL REFERENCES orb2_studies (id) ON DELETE CASCADE,
+    primary_symbol TEXT   NOT NULL,               -- the stock the configuration was optimised on
+    configs        JSONB  NOT NULL,               -- frozen breakout / reversal configurations
+    validation     JSONB  NOT NULL,               -- {setup: {symbol: {full|optimisation|verification: stats}}}
+    PRIMARY KEY (study_id, primary_symbol)
+);

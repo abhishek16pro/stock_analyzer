@@ -9,6 +9,10 @@ Stored per study:
   orb2_trades    the trades of each stock's frozen configurations (breakout, reversal, combined)
   data/orb2/study_<id>/<symbol>.json.gz   every tested combination with its optimisation-period stats
                                           and each walk-forward fold's pick (reproducibility)
+
+Sector studies (sector.py) are studies with settings["sector"]: after a stock is optimised, its frozen
+configurations are run unchanged on every other stock of the sector (orb2_sector_results), and when all stocks
+are done the configurations are ranked by cross-stock consistency (orb2_sector_studies.ranking).
 """
 from __future__ import annotations
 
@@ -31,6 +35,7 @@ from ...sessions import session_for
 from .. import data
 from . import optimize as op
 from . import regime as rg
+from . import sector as sec
 from .engine import REASONS
 
 log = logging.getLogger(__name__)
@@ -47,13 +52,13 @@ def code_version() -> str:
 
 
 def _worker(symbol: str, settings: dict, study_id: int):
-    """Runs in a worker process."""
+    """Runs in a worker process. Returns (symbol, report, trade rows, sector validation or None)."""
     try:
         report, store = op.optimise_stock(symbol, settings)
     except Exception as exc:  # report the failure for this stock, keep the study going
         import traceback
         return symbol, {"symbol": symbol, "status": "error", "error": f"{type(exc).__name__}: {exc}",
-                        "trace": traceback.format_exc()[-2000:]}, []
+                        "trace": traceback.format_exc()[-2000:]}, [], None
     rec = store.pop("_records", None)
     if rec:
         d = RECORD_DIR / f"study_{study_id}"
@@ -61,7 +66,17 @@ def _worker(symbol: str, settings: dict, study_id: int):
         with gzip.open(d / f"{symbol.replace(':', '_')}.json.gz", "wt", encoding="utf-8") as fh:
             json.dump({"symbol": symbol, "settings": settings, "setups": rec}, fh)
     vstart = report.get("data", {}).get("verify_start")
-    return symbol, report, _trade_rows(symbol, store, vstart)
+    validation = None
+    if settings.get("sector") and report.get("status") == "done":
+        configs = {k: report["setups"][k]["config"] for k in ("breakout", "reversal")
+                   if report["setups"].get(k, {}).get("config")}
+        try:
+            validation = {"configs": configs,
+                          "validation": sec.validate(symbol, configs, settings["sector"]["symbols"], settings)
+                          if configs else {}}
+        except Exception as exc:
+            validation = {"configs": configs, "validation": {}, "error": f"{type(exc).__name__}: {exc}"}
+    return symbol, report, _trade_rows(symbol, store, vstart), validation
 
 
 def _trade_rows(symbol: str, store: dict, vstart: str | None) -> list[tuple]:
@@ -128,7 +143,8 @@ class StudyManager:
             conn.commit()
 
     def submit(self, symbols: list[str], name: str | None = None, settings: dict | None = None,
-               wait_done: bool = False, echo=None) -> int:
+               wait_done: bool = False, echo=None, sector: dict | None = None) -> int:
+        """sector: {id, name, dates, costs} makes it a sector study (settings carry window, costs and symbols)."""
         s = {**op.SETTINGS, **(settings or {})}
         with pg.connect() as conn:
             sid = conn.execute(
@@ -136,6 +152,11 @@ class StudyManager:
                 " VALUES (%s, %s, %s, %s, %s) RETURNING id",
                 (name, symbols, json.dumps(s), code_version(),
                  json.dumps({"done": 0, "total": len(symbols)}))).fetchone()[0]
+            if sector:
+                conn.execute("INSERT INTO orb2_sector_studies (study_id, sector_id, sector_name, dates, costs)"
+                             " VALUES (%s, %s, %s, %s, %s)",
+                             (sid, sector.get("id"), sector["name"], json.dumps(sector["dates"]),
+                              json.dumps(sector["costs"])))
             conn.commit()
         fut = self._jobs.submit(self._run, sid, symbols, s, echo)
         if wait_done:
@@ -165,10 +186,10 @@ class StudyManager:
                             fu.cancel()
                         raise InterruptedError
                     for fu in finished:
-                        sym, rep, rows = fu.result()
+                        sym, rep, rows, validation = fu.result()
                         done += 1
                         errors += rep.get("status") != "done"
-                        self._store(sid, sym, rep, rows)
+                        self._store(sid, sym, rep, rows, validation)
                         with pg.connect() as conn:
                             conn.execute("UPDATE orb2_studies SET progress = %s WHERE id = %s",
                                          (json.dumps({"done": done, "total": len(symbols), "errors": errors,
@@ -176,6 +197,8 @@ class StudyManager:
                             conn.commit()
                         if echo:
                             echo(sym, rep)
+            if s.get("sector"):
+                self._rank(sid, symbols)
             status, err = "done", None
         except InterruptedError:
             status, err = "cancelled", None
@@ -192,8 +215,23 @@ class StudyManager:
         log.info("ORB v2 study %s %s: %d stocks in %.0fs", sid, status, done, time.monotonic() - t0)
 
     @staticmethod
-    def _store(sid: int, sym: str, rep: dict, rows: list[tuple]) -> None:
+    def _rank(sid: int, symbols: list[str]) -> None:
         with pg.connect() as conn:
+            exps = {p: {"validation": v} for p, v in conn.execute(
+                "SELECT primary_symbol, validation FROM orb2_sector_results WHERE study_id = %s", (sid,)).fetchall()}
+            conn.execute("UPDATE orb2_sector_studies SET ranking = %s WHERE study_id = %s",
+                         (json.dumps(clean(sec.rank(exps, symbols))), sid))
+            conn.commit()
+
+    @staticmethod
+    def _store(sid: int, sym: str, rep: dict, rows: list[tuple], validation: dict | None = None) -> None:
+        with pg.connect() as conn:
+            if validation is not None:
+                conn.execute("DELETE FROM orb2_sector_results WHERE study_id = %s AND primary_symbol = %s", (sid, sym))
+                conn.execute("INSERT INTO orb2_sector_results (study_id, primary_symbol, configs, validation)"
+                             " VALUES (%s, %s, %s, %s)",
+                             (sid, sym, json.dumps(clean(validation["configs"])),
+                              json.dumps(clean(validation["validation"]))))
             conn.execute("DELETE FROM orb2_reports WHERE study_id = %s AND symbol = %s", (sid, sym))
             conn.execute("INSERT INTO orb2_reports (study_id, symbol, status, summary, report) VALUES (%s,%s,%s,%s,%s)",
                          (sid, sym, rep.get("status", "error"), json.dumps(clean(summary_row(rep))),

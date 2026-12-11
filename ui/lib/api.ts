@@ -319,7 +319,52 @@ export interface Orb2ManualResult {
     trades: Orb2ManualTrade[];
     rules?: [string, string][];
     config?: Record<string, Orb2ParamValue>;
+    money?: Partial<Record<SectorPeriod, SectorMoney>>; // sector studies: return %, Rs, after costs
   }>>;
+  cost_pct?: number;                     // round-trip costs taken off every trade (sector studies)
+  capital?: number | null;               // Rs per trade (sector studies)
+  verify_start?: string;
+  primary?: string;
+}
+
+// ------------------------------------------------------------------ sector studies (ORB Lab "Sector lab")
+
+export interface Sector { id: number; name: string; symbols: string[]; created_at: string; updated_at: string }
+export interface CostSettings { capital: number; brokerage_per_order: number; brokerage_pct: number; slippage_pct: number }
+export interface CostBreakdown { exchange: string; items: Record<string, number>; round_trip_pct: number; round_trip_rs: number; capital: number }
+export interface CostPreview { settings: CostSettings; NSE: CostBreakdown; MCX: CostBreakdown; defaults: CostSettings }
+export type SectorPeriod = "full" | "optimisation" | "verification";
+/** One stock run with one configuration, every trade sized to the same capital, after costs. */
+export interface SectorMoney {
+  trades: number; win_rate?: number; roi_pct?: number; net_profit?: number; avg_ret_pct?: number; avg_profit?: number;
+  profit_factor?: number; max_dd_pct?: number; max_dd_rs?: number; rr?: number | null; expectancy_r?: number; ret_dd?: number | null;
+}
+export interface SectorPeriodSummary {
+  profitable: number; unprofitable: number; too_few_trades: number;
+  avg_roi_pct: number | null; median_roi_pct: number | null; roi_std_pct: number | null;
+  avg_win_rate: number | null; avg_profit_factor: number | null; avg_trades: number | null;
+  worst_dd_pct: number | null; median_ret_dd: number | null; total_net_profit: number;
+}
+export interface SectorRankRow extends Record<SectorPeriod, SectorPeriodSummary> {
+  rank: number; primary: string; setup: Orb2Setup; validation_stocks: number; evaluated: number;
+  in_sample: SectorMoney | null; own_verification: SectorMoney | null;
+  profitable_share: number; verification_profitable_share: number; rating: "Strong" | "Good" | "Moderate" | "Weak"; score: number | null;
+}
+export interface SectorDates { start: string; end: string; verify_start: string; per_stock?: Record<string, [string, string]> }
+export interface SectorStudyRow {
+  id: number; sector: string; sector_id: number | null; created_at: string; finished_at: string | null; status: string;
+  symbols: string[]; progress: Orb2Progress; error: string | null; dates: SectorDates; cost_pct: number | null; ranked: boolean;
+}
+export type SectorCell = Partial<Record<SectorPeriod, SectorMoney>> & { error?: string };
+export interface SectorStudy extends Omit<SectorStudyRow, "cost_pct" | "ranked"> {
+  costs: CostSettings & { breakdown: CostBreakdown };
+  ranking: SectorRankRow[] | null; ranking_partial?: boolean;
+  tickers: Record<string, string>;
+  results: Record<string, { configs: Record<string, Record<string, number>>; validation: Partial<Record<Orb2Setup, Record<string, SectorCell>>> }>;
+  primaries: Record<string, { status: string; error: string | null; parameters: Record<"breakout" | "reversal", [string, string][] | null> }>;
+  rules: { min_trades: number; ratings: { name: string; profitable_share: number; verification_share: number; median_positive: boolean }[] };
+  settings: { verify_months?: number };
+  code_version: string | null;
 }
 
 // ------------------------------------------------------------------ fetch
