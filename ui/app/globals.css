@@ -182,3 +182,39 @@ textarea.code { width: 100%; min-height: 180px; font: 12px/1.45 var(--mono); col
 .seg [class^="dot-"] { display: inline-block; width: 7px; height: 7px; border-radius: 50%; margin-left: 4px; vertical-align: 1px; background: var(--muted); }
 .seg .dot-ok { background: var(--ok); } .seg .dot-warn { background: var(--warn); } .seg .dot-fail { background: var(--fail); }
 .field.wide { grid-template-columns: 1fr; gap: 3px; }
+
+/* ---------- trade chart (ORB Lab trades): neutral candles so the levels stand out */
+:root { --candle-up: #b4bcc8; --candle-down: #5d6675; }
+@media (prefers-color-scheme: dark) { :root { --candle-up: #5d6878; --candle-down: #a9b2c0; } }
+.trade-chart { margin-top: 14px; border-top: 1px solid var(--line); padding-top: 12px; }
+.tc-head { display: flex; justify-content: space-between; align-items: center; gap: 10px; flex-wrap: wrap; font-size: 13px; }
+.tc-up line { stroke: var(--candle-up); stroke-width: 1; } .tc-up rect { fill: var(--candle-up); }
+.tc-down line { stroke: var(--candle-down); stroke-width: 1; } .tc-down rect { fill: var(--candle-down); }
+.chart .tc-orbox { fill: var(--series-1); fill-opacity: .12; stroke: var(--series-1); stroke-width: 1; }
+.chart .tc-orline { stroke: var(--series-1); stroke-width: 1.5; stroke-dasharray: 5 4; }
+.chart .tc-trigline { stroke: var(--series-1); stroke-width: 1; stroke-dasharray: 1 3; }
+.chart .tc-reward { fill: var(--up); fill-opacity: .13; }
+.chart .tc-risk { fill: var(--down); fill-opacity: .13; }
+.chart .tc-tgtline { stroke: var(--up); stroke-width: 2; }
+.chart .tc-slline { stroke: var(--down); stroke-width: 2; }
+.chart .tc-entryline { stroke: var(--text); stroke-width: 1.5; stroke-dasharray: 4 3; }
+.chart .tc-partline { stroke: var(--up); stroke-width: 1.5; stroke-dasharray: 2 3; }
+.chart .tc-sq { stroke: var(--muted); stroke-width: 1; stroke-dasharray: 3 3; opacity: .7; }
+.chart .tc-path { stroke: var(--text); stroke-width: 1; stroke-dasharray: 2 3; }
+.chart .tc-arrow { fill: var(--series-1); stroke: var(--card); stroke-width: 2; paint-order: stroke; }
+.chart .tc-exit-win { fill: var(--up); stroke: var(--card); stroke-width: 2; }
+.chart .tc-exit-loss { fill: var(--down); stroke: var(--card); stroke-width: 2; }
+.chart .tc-label { font-size: 11px; font-weight: 600; fill: var(--text); font-variant-numeric: tabular-nums; }
+.chart .tc-lead { stroke: var(--muted); stroke-width: 1; }
+.chart .tc-label.tc-or, .chart .tc-label.tc-trig { fill: var(--series-1); }
+.chart .tc-label.tc-sl { fill: var(--down); } .chart .tc-label.tc-tgt, .chart .tc-label.tc-part { fill: var(--up); }
+.legend .lg-or { background: color-mix(in srgb, var(--series-1) 25%, transparent); border: 1px solid var(--series-1); }
+.legend .lg-entry { background: var(--series-1); clip-path: polygon(50% 0, 100% 100%, 0 100%); border-radius: 0; }
+.legend .lg-sl { background: var(--down); height: 3px !important; vertical-align: 3px !important; }
+.legend .lg-tgt { background: var(--up); height: 3px !important; vertical-align: 3px !important; }
+.legend .lg-exit { background: var(--muted); border-radius: 50% !important; }
+.legend .lg-trig { border-top: 2px dotted var(--series-1); height: 0 !important; vertical-align: 3px !important; }
+.tc-words { margin: 8px 0 0; padding-left: 18px; font-size: 13px; line-height: 1.6; }
+tr.pick { cursor: pointer; }
+.mcx-tag { margin-left: 6px; font-size: 10px; font-weight: 600; letter-spacing: .04em; color: var(--warn); background: var(--warn-bg);
+           border-radius: 4px; padding: 0 5px; align-self: center; }

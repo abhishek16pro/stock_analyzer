@@ -4,9 +4,35 @@ from __future__ import annotations
 from psycopg.types.json import Jsonb
 
 
-def active_symbols(conn) -> list[str]:
+def active_symbols(conn, streamable: bool = False) -> list[str]:
+    """Active subscriptions. streamable=True leaves out the app's own virtual symbols (continuous commodity
+    series), which Fyers' websocket does not know."""
+    sql = "SELECT s.symbol FROM subscriptions s JOIN instruments i USING (symbol) WHERE s.active"
+    if streamable:
+        sql += " AND NOT i.virtual"
+    return [r[0] for r in conn.execute(sql + " ORDER BY s.symbol").fetchall()]
+
+
+def stream_targets(conn, today) -> tuple[list[str], dict[str, str]]:
+    """What the websocket should subscribe: the real symbols, plus for each continuous commodity series the
+    contract it follows today. Returns (symbols, {continuous symbol: contract})."""
+    from .commodities import live_contract, root_of
+    symbols = active_symbols(conn, streamable=True)
+    aliases = {}
+    for (s,) in conn.execute("SELECT s.symbol FROM subscriptions s JOIN instruments i USING (symbol)"
+                             " WHERE s.active AND i.category = 'commodity'").fetchall():
+        root = root_of(s)
+        k = live_contract(conn, root, today) if root else None
+        if k:
+            aliases[s] = k
+    return sorted(set(symbols) | set(aliases.values())), aliases
+
+
+def commodity_symbols(conn) -> list[str]:
+    """Active, already downloaded continuous commodity subscriptions (topped up each morning)."""
     return [r[0] for r in conn.execute(
-        "SELECT symbol FROM subscriptions WHERE active ORDER BY symbol").fetchall()]
+        "SELECT s.symbol FROM subscriptions s JOIN instruments i USING (symbol)"
+        " WHERE s.active AND s.backfilled_at IS NOT NULL AND i.category = 'commodity'").fetchall()]
 
 
 def downloaded_symbols(conn) -> list[str]:

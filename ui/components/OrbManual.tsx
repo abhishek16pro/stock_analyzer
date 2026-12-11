@@ -3,7 +3,7 @@
 // ORB Lab "Backtest my settings": the user's own breakout / reversal settings on one stock, over all stored
 // 1-minute data (or a date range). No optimisation and no hold-out period. Points and R, no brokerage.
 
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import {
   api, post,
   type Orb2ManualField, type Orb2ManualResult, type Orb2ManualSchema, type Orb2ManualSetup, type Orb2Metrics,
@@ -12,13 +12,17 @@ import {
 import { int, num } from "@/lib/format";
 import { useToast } from "@/components/Toast";
 import { EquityChart } from "@/components/Charts";
-import { MetricsTable, REGIME_LABEL, SETUP_LABEL, SETUPS, pctv, pf, shortTicker, signed, toneOf } from "@/components/orb2-shared";
+import { TradeChart } from "@/components/TradeChart";
+import { MetricsTable, REGIME_LABEL, SETUP_LABEL, SETUPS, pctv, pf, pointNote, shortTicker, signed, toneOf } from "@/components/orb2-shared";
 
 /** Settings handed over from an optimiser report ("Use these settings"). `nonce` makes repeated clicks count. */
 export type ManualPreset = { symbol: string; setup: Orb2ManualSetup; values: Record<string, Orb2ParamValue>; source: string; nonce: number };
 
 type Values = Record<Orb2ManualSetup, Record<string, Orb2ParamValue>>;
 const MANUAL: Orb2ManualSetup[] = ["breakout", "reversal"];
+/** Settings depend on the trading day (NSE 09:15–15:15 square-off, MCX 09:00–23:15), so schema and values are kept per session. */
+const sessionKey = (symbol: string) => (symbol.startsWith("MCX:") ? "MCX" : "NSE");
+const defaultsOf = (s: Orb2ManualSchema): Values => ({ breakout: { ...s.breakout.defaults }, reversal: { ...s.reversal.defaults } });
 const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
 
 function applies(f: Orb2ManualField, v: Record<string, Orb2ParamValue>) {
@@ -36,16 +40,21 @@ function unitOf(f: Orb2ManualField, v: Record<string, Orb2ParamValue>) {
 }
 
 export default function OrbManual({ stocks, preset, defaultRisk }: {
-  stocks: { symbol: string; ticker: string; name: string; first: string | null; last: string | null }[];
+  stocks: { symbol: string; ticker: string; name: string; first: string | null; last: string | null; exchange?: string | null; point_value?: number | null }[];
   preset: ManualPreset | null;
   defaultRisk: number;
 }) {
   const toast = useToast();
-  const [schema, setSchema] = useState<Orb2ManualSchema | null>(null);
+  const [schemas, setSchemas] = useState<Record<string, Orb2ManualSchema>>({});
   const [schemaErr, setSchemaErr] = useState<string | null>(null);
-  const [values, setValues] = useState<Values | null>(null);
+  const [valuesBy, setValuesBy] = useState<Record<string, Values>>({});
   const [use, setUse] = useState<Record<Orb2ManualSetup, boolean>>({ breakout: true, reversal: false });
   const [symbol, setSymbol] = useState("");
+  const sk = sessionKey(symbol);
+  const schema = schemas[sk] ?? null;
+  const values = valuesBy[sk] ?? (schema ? defaultsOf(schema) : null);
+  const setValues = (v: Values) => setValuesBy((m) => ({ ...m, [sk]: v }));
+  const appliedPreset = useRef<number | null>(null);
   const [filter, setFilter] = useState("");
   const [start, setStart] = useState("");
   const [end, setEnd] = useState("");
@@ -55,21 +64,27 @@ export default function OrbManual({ stocks, preset, defaultRisk }: {
   const [res, setRes] = useState<Orb2ManualResult | null>(null);
   const [view, setView] = useState<Orb2Setup>("breakout");
 
-  useEffect(() => {
-    api<Orb2ManualSchema>("/api/orb2/manual/schema").then((s) => {
-      setSchema(s);
-      setValues((v) => v ?? { breakout: { ...s.breakout.defaults }, reversal: { ...s.reversal.defaults } });
-    }, (e) => setSchemaErr((e as Error).message));
-  }, []);
+  useEffect(() => { // one schema per session, fetched the first time a stock of that session is picked
+    if (schemas[sk]) return;
+    api<Orb2ManualSchema>(`/api/orb2/manual/schema${symbol ? `?symbol=${encodeURIComponent(symbol)}` : ""}`).then(
+      (s) => setSchemas((m) => ({ ...m, [sk]: s })), (e) => setSchemaErr((e as Error).message));
+  }, [sk]); // eslint-disable-line react-hooks/exhaustive-deps
 
-  useEffect(() => { // settings handed over from an optimiser report
-    if (!preset || !schema) return;
+  useEffect(() => { // settings handed over from an optimiser report; waits for that stock's session schema
+    if (!preset || appliedPreset.current === preset.nonce) return;
     setSymbol(preset.symbol);
-    setValues((v) => ({ ...(v as Values), [preset.setup]: { ...schema[preset.setup].defaults, ...preset.values } }));
+    const pk = sessionKey(preset.symbol);
+    const sc = schemas[pk];
+    if (!sc) return;
+    appliedPreset.current = preset.nonce;
+    setValuesBy((m) => {
+      const base = m[pk] ?? defaultsOf(sc);
+      return { ...m, [pk]: { ...base, [preset.setup]: { ...sc[preset.setup].defaults, ...preset.values } } };
+    });
     setUse((u) => ({ ...u, [preset.setup]: true }));
     setErr(null);
     toast(`Loaded the optimised ${preset.setup} settings for ${shortTicker(preset.symbol)} (${preset.source}). Change anything, then Run.`);
-  }, [preset?.nonce, schema]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [preset?.nonce, schemas]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const shown = useMemo(() => {
     const q = filter.trim().toLowerCase();
@@ -78,10 +93,13 @@ export default function OrbManual({ stocks, preset, defaultRisk }: {
   const stock = stocks.find((s) => s.symbol === symbol);
 
   if (schemaErr) return <div className="card err-text">{schemaErr}</div>;
-  if (!schema || !values) return <div className="card empty">Loading settings…</div>;
+  if (!Object.keys(schemas).length) return <div className="card empty">Loading settings…</div>;
 
   function setVal(setup: Orb2ManualSetup, key: string, v: Orb2ParamValue) {
-    setValues((prev) => ({ ...(prev as Values), [setup]: { ...(prev as Values)[setup], [key]: v } }));
+    setValuesBy((m) => {
+      const cur = m[sk] ?? defaultsOf(schema!);
+      return { ...m, [sk]: { ...cur, [setup]: { ...cur[setup], [key]: v } } };
+    });
   }
 
   async function run() {
@@ -103,7 +121,7 @@ export default function OrbManual({ stocks, preset, defaultRisk }: {
     }
   }
 
-  const canRun = !!symbol && (use.breakout || use.reversal) && !busy;
+  const canRun = !!symbol && !!values && (use.breakout || use.reversal) && !busy;
 
   return (
     <div className="bt">
@@ -114,7 +132,9 @@ export default function OrbManual({ stocks, preset, defaultRisk }: {
           {shown.map((s) => (
             <label key={s.symbol} className="chk" style={{ display: "flex", padding: "2px 0" }}>
               <input type="radio" name="orb2-manual-stock" checked={symbol === s.symbol} onChange={() => setSymbol(s.symbol)} />
-              <span className="ticker">{s.ticker}</span> <span className="name">{s.name}</span>
+              <span className="ticker">{s.ticker}</span>
+              {s.exchange === "MCX" && <span className="mcx-tag" title="MCX commodity futures, continuous series">MCX</span>}
+              <span className="name">{s.name}</span>
             </label>
           ))}
           {!shown.length && <div className="sub">No stock with 1-minute data matches. Download history on Select stocks first.</div>}
@@ -126,9 +146,16 @@ export default function OrbManual({ stocks, preset, defaultRisk }: {
           <label className="field"><span>To<small>empty = last stored day</small></span><input type="date" value={end} onChange={(e) => setEnd(e.target.value)} /></label>
           <label className="field"><span>Risk per trade (₹)<small>only for the ₹ figures</small></span><input type="number" min={1} value={risk} onChange={(e) => setRisk(e.target.value)} /></label>
           {stock && <div className="sub">{stock.ticker}: 1-minute data {stock.first?.slice(0, 10)} → {stock.last?.slice(0, 10)}</div>}
+          {stock && schema && schema.session.name !== "NSE" && (
+            <div className="sub">
+              {schema.session.name} day {schema.session.start}–{schema.session.close}; open trades close at {schema.session.square_off}.
+              {pointNote(stock.point_value) ? ` ${pointNote(stock.point_value)}.` : ""}
+            </div>
+          )}
         </fieldset>
 
-        {MANUAL.map((setup) => (
+        {(!schema || !values) && <fieldset><div className="sub">Loading {sk} settings…</div></fieldset>}
+        {schema && values && MANUAL.map((setup) => (
           <fieldset key={setup}>
             <legend>
               <label className="chk" style={{ color: "var(--text)" }}>
@@ -204,7 +231,8 @@ function ParamField({ f, value, unit, changed, onChange }: {
     return (
       <label className={`field ${changed ? "changed" : ""}`}>
         {label}
-        <input type="time" step={60} min="09:16" max="15:14" value={String(value)} onChange={(e) => onChange(e.target.value)} />
+        <input type="time" step={60} min={f.min != null ? String(f.min) : undefined} max={f.max != null ? String(f.max) : undefined}
+          value={String(value)} onChange={(e) => onChange(e.target.value)} />
       </label>
     );
   }
@@ -224,11 +252,17 @@ function ManualResults({ res, view, setView }: { res: Orb2ManualResult; view: Or
   const r = res.results[view] ?? res.results[avail[0]]!;
   const s = r.summary;
   const d = res.data;
+  const sq = d.session?.square_off ?? "15:15";
+  const hasContract = r.trades.some((t) => t.contract);
+  const cols = 15 + (view === "combined" ? 1 : 0) + (hasContract ? 1 : 0);
   const [page, setPage] = useState(0);
-  useEffect(() => setPage(0), [view, res]);
+  const [sel, setSel] = useState(0);                  // index into r.trades of the trade drawn below the table
+  useEffect(() => { setPage(0); setSel(0); }, [view, res]);
   const per = 50;
   const pages = Math.max(1, Math.ceil(r.trades.length / per));
   const rows = r.trades.slice(page * per, (page + 1) * per);
+  const picked = r.trades[Math.min(sel, r.trades.length - 1)];
+  const pick = (k: number) => { setSel(k); setPage(Math.floor(k / per)); };
   const tiles: [string, string, string][] = [
     ["Trades", int(s.trades), `${d.tradable_sessions} tradable sessions`],
     ["Win rate", pctv(s.win_rate), `${s.wins ?? 0} won · ${s.losses ?? 0} lost`],
@@ -244,7 +278,11 @@ function ManualResults({ res, view, setView }: { res: Orb2ManualResult; view: Or
         <h2>
           {shortTicker(res.symbol)} · my settings
           <span className="right row">
-            <span className="muted">{d.first} → {d.last} · {d.sessions} sessions · ATR ~{num(d.median_atr_pts)} pts · {res.runtime_sec}s</span>
+            <span className="muted">
+              {d.first} → {d.last} · {d.sessions} sessions · typical day range ~{d.median_atr_pct != null ? `${num(d.median_atr_pct)}%` : "–"}
+              {d.session && d.session.name !== "NSE" ? ` · ${d.session.name} ${d.session.start}–${d.session.square_off}` : ""}
+              {pointNote(d.point_value) ? ` · ${pointNote(d.point_value)}` : ""} · {res.runtime_sec}s
+            </span>
             <div className="seg">
               {avail.map((k) => <button key={k} className={view === k ? "on" : ""} onClick={() => setView(k)}>{SETUP_LABEL[k]}</button>)}
             </div>
@@ -256,7 +294,7 @@ function ManualResults({ res, view, setView }: { res: Orb2ManualResult; view: Or
           </div>
         )}
         <div className="sub">
-          Whole period, no hold-out: these numbers are in-sample if you tuned the settings on this same data. Points are per share, before brokerage.
+          Whole period, no hold-out: these numbers are in-sample if you tuned the settings on this same data. Points are {d.point_value ? "price points (× the ₹ per point for one lot)" : "per share"}, before brokerage.
         </div>
       </div>
 
@@ -329,36 +367,50 @@ function ManualResults({ res, view, setView }: { res: Orb2ManualResult; view: Or
         <div className="table-wrap" style={{ maxHeight: 460 }}>
           <table>
             <thead>
-              <tr><th>Day</th>{view === "combined" && <th>Setup</th>}<th>Side</th><th>In</th><th>Out</th>
+              <tr><th>Day</th>{view === "combined" && <th>Setup</th>}{hasContract && <th>Contract</th>}<th>Side</th><th>In</th><th>Out</th>
                 <th className="num">Entry</th><th className="num">Stop</th><th className="num">Target</th><th className="num">Exit</th><th>Reason</th>
                 <th className="num">Points</th><th className="num">R</th><th className="num">MFE</th><th className="num">MAE</th><th>Regime</th></tr>
             </thead>
             <tbody>
               {rows.map((t, i) => (
-                <tr key={`${t.day}-${t.entry_time}-${i}`}>
+                <tr key={`${t.day}-${t.entry_time}-${i}`} className={`pick ${page * per + i === sel ? "sel" : ""}`}
+                  onClick={() => setSel(page * per + i)} title="Show this trade on the chart below">
                   <td>{t.day}</td>
                   {view === "combined" && <td className="muted">{t.setup}</td>}
+                  {hasContract && <td className="muted">{t.contract ? shortTicker(t.contract) : "–"}</td>}
                   <td className={t.side > 0 ? "up" : "down"}>{t.side > 0 ? "long" : "short"}</td>
                   <td>{t.entry_time}</td><td>{t.exit_time}</td>
                   <td className="num">{num(t.entry)}</td><td className="num muted">{num(t.stop)}</td><td className="num muted">{num(t.target)}</td>
                   <td className="num">{num(t.exit)}</td>
-                  <td className="muted">{t.reason === "eod" ? "15:15 close" : t.reason}{t.partial ? " · partial" : ""}</td>
+                  <td className="muted">{t.reason === "eod" ? `${sq} close` : t.reason}{t.partial ? " · partial" : ""}</td>
                   <td className={`num ${toneOf(t.pts)}`}>{signed(t.pts)}</td>
                   <td className={`num ${toneOf(t.r)}`}>{signed(t.r)}</td>
                   <td className="num muted">{num(t.mfe)}</td><td className="num muted">{num(t.mae)}</td>
                   <td className="muted">{t.regime ? REGIME_LABEL[t.regime] : "–"}</td>
                 </tr>
               ))}
-              {!rows.length && <tr><td colSpan={15} className="muted">No trades.</td></tr>}
+              {!rows.length && <tr><td colSpan={cols} className="muted">No trades.</td></tr>}
             </tbody>
           </table>
         </div>
         <div className="pager">
-          <span>{int(r.trades.length)} trades · times are 1-minute bar starts (IST); exit time is the end of the exit bar</span>
+          <span>{int(r.trades.length)} trades · click a row to see it on the chart below · times are 1-minute bar starts (IST); exit time is the end of the exit bar</span>
           <button className="small" disabled={page === 0} onClick={() => setPage(page - 1)}>Prev</button>
           <span>{page + 1} / {pages}</span>
           <button className="small" disabled={page + 1 >= pages} onClick={() => setPage(page + 1)}>Next</button>
         </div>
+        {picked && (
+          <TradeChart
+            symbol={res.symbol}
+            trade={picked}
+            sameDay={r.trades.filter((t) => t.day === picked.day)}
+            config={res.results[(picked.setup in res.results ? picked.setup : view) as Orb2Setup]?.config}
+            title={SETUP_LABEL[(picked.setup || view) as Orb2Setup] ?? picked.setup}
+            position={`trade ${int(Math.min(sel, r.trades.length - 1) + 1)} of ${int(r.trades.length)}`}
+            onPrev={sel > 0 ? () => pick(sel - 1) : undefined}
+            onNext={sel + 1 < r.trades.length ? () => pick(sel + 1) : undefined}
+          />
+        )}
       </div>
     </>
   );

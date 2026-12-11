@@ -18,6 +18,7 @@ from ..backtest.orb2.study import clean as op_clean
 from ..backtest.runner import resolve_symbols
 from ..config import IST
 from ..db import postgres as pg
+from ..sessions import session_for
 
 bp = Blueprint("orb2", __name__, url_prefix="/api/orb2")
 manager: StudyManager | None = None
@@ -53,9 +54,14 @@ def _stock_lists(fresh: bool = False) -> dict:
             for idx, sym in conn.execute("SELECT index_name, symbol FROM index_members ORDER BY 1, 2").fetchall():
                 members.setdefault(idx, []).append(sym)
             have = {s["symbol"] for s in stocks}
+            unis = {k: [s for s in v if s in have] for k, v in members.items()}
+            comm = [s["symbol"] for s in stocks if s.get("category") == "commodity"]
+            if comm:
+                unis["MCX commodities"] = comm
             _meta_cache["value"] = {
-                "stocks": [{k: s[k] for k in ("symbol", "ticker", "name", "first", "last")} for s in stocks],
-                "universes": {k: [s for s in v if s in have] for k, v in members.items()},
+                "stocks": [{k: s.get(k) for k in ("symbol", "ticker", "name", "first", "last", "category", "exchange",
+                                                  "point_value")} for s in stocks],
+                "universes": unis,
             }
             _meta_cache["at"], _meta_cache["stamp"] = time.time(), stamp
         return _meta_cache["value"]
@@ -72,8 +78,9 @@ def meta():
 
 @bp.get("/manual/schema")
 def manual_schema():
-    """Every parameter of both setups for the "Backtest my settings" form."""
-    return jsonify(manual.schema())
+    """Every parameter of both setups for the "Backtest my settings" form, for the session of ?symbol=
+    (NSE stocks 09:15-15:30, MCX commodities 09:00-23:30/23:55)."""
+    return jsonify(manual.schema(session_for(request.args.get("symbol") or "")))
 
 
 @bp.post("/manual")
@@ -88,7 +95,7 @@ def manual_run():
     try:
         for setup in ("breakout", "reversal"):
             if isinstance(b.get(setup), dict):
-                configs[setup] = manual.clean(setup, b[setup])
+                configs[setup] = manual.clean(setup, b[setup], session_for(symbol))
         if not configs:
             raise ValueError("choose breakout, reversal or both")
         start = date.fromisoformat(b["start"]) if b.get("start") else None
@@ -107,6 +114,20 @@ def manual_run():
         return jsonify(op_clean(manual.run(symbol, configs, risk, start, end)))
     except ValueError as exc:
         abort(400, description=str(exc))
+
+
+@bp.get("/day")
+def day_chart():
+    """One session's 1-minute candles + that day's ATR, for the trade chart under the trades tables."""
+    symbol = request.args.get("symbol") or abort(400, description="symbol is required")
+    try:
+        day = date.fromisoformat(request.args.get("day", ""))
+    except ValueError:
+        abort(400, description="day must be YYYY-MM-DD")
+    try:
+        return jsonify(op_clean(manual.day_chart(symbol, day)))
+    except LookupError as exc:
+        abort(404, description=str(exc))
 
 
 @bp.post("/studies")
@@ -192,13 +213,14 @@ def get_trades(sid: int):
         total = conn.execute(f"SELECT count(*) FROM orb2_trades WHERE {clause}", params).fetchone()[0]
         rows = conn.execute(
             f"SELECT day, period, side, entry_time, exit_time, entry, stop, target, exit, reason, partial, pts, r,"
-            f" mfe, mae, regime, source FROM orb2_trades WHERE {clause} ORDER BY day, entry_time LIMIT %s OFFSET %s",
+            f" mfe, mae, regime, source, contract FROM orb2_trades WHERE {clause} ORDER BY day, entry_time"
+            f" LIMIT %s OFFSET %s",
             [*params, limit, offset]).fetchall()
         curve = conn.execute(
             f"SELECT day, period, sum(pts), count(*) FROM orb2_trades WHERE study_id = %s AND symbol = %s AND setup = %s"
             f" GROUP BY 1, 2 ORDER BY 1", [sid, symbol, setup]).fetchall()
     keys = ("day", "period", "side", "entry_time", "exit_time", "entry", "stop", "target", "exit", "reason", "partial",
-            "pts", "r", "mfe", "mae", "regime", "source")
+            "pts", "r", "mfe", "mae", "regime", "source", "contract")
     cum, eq = 0.0, []
     for d, per, pts, n in curve:
         cum += float(pts)

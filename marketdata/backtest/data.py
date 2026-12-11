@@ -1,9 +1,12 @@
 """1-minute bars as day x minute matrices.
 
-Every NSE session is 09:15-15:30 = 375 one-minute bars, so a symbol's history becomes
-arrays of shape (days, 375) with NaN for minutes without trades. Strategies then work on
-all days at once with numpy. Matrices are cached in data/cache/ and rebuilt when the
-underlying candles change.
+Every session of an exchange has a fixed grid of one-minute bars (marketdata/sessions.py): NSE 09:15-15:30 =
+375 bars, MCX 09:00-23:55 = 895 bars. A symbol's history becomes arrays of shape (days, bars) with NaN for
+minutes without trades. Strategies then work on all days at once with numpy. Matrices are cached in
+data/cache/ and rebuilt when the underlying candles change.
+
+Continuous commodity series (MCX:<ROOT>-CONT, see marketdata/commodities.py) also carry, per day, the
+contract that was traded and that contract's own previous close (so a roll gap is not counted as a move).
 """
 from __future__ import annotations
 
@@ -17,24 +20,24 @@ import numpy as np
 
 from ..config import ROOT
 from ..db import postgres as pg
+from ..sessions import NSE, Session, session_for
 
-SESSION_START_SEC = 9 * 3600 + 15 * 60       # 09:15 IST
-SESSION_BARS = 375                           # 09:15 .. 15:29 bar starts
+# NSE values, kept for ORB v1 (marketdata/backtest/orb.py), which only trades NSE stocks.
+SESSION_START_SEC = NSE.start_min * 60       # 09:15 IST
+SESSION_BARS = NSE.bars                      # 09:15 .. 15:29 bar starts
 IST_OFFSET_SEC = 19800
 CACHE_DIR = ROOT / "data" / "cache"
-MIN_BARS_PER_DAY = 300                       # skip half/special sessions (Muhurat, partial today)
+MIN_BARS_PER_DAY = NSE.min_bars              # skip half/special sessions (Muhurat, partial today)
+CACHE_VERSION = "2"                          # bump when the cached arrays change
 
 
-def minute_index(t: str | dtime) -> int:
-    """'09:30' -> index of the 1-minute bar starting at that time (0 = 09:15)."""
-    if isinstance(t, str):
-        t = dtime.fromisoformat(t)
-    return (t.hour * 3600 + t.minute * 60 - SESSION_START_SEC) // 60
+def minute_index(t: str | dtime, session: Session = NSE) -> int:
+    """'09:30' -> index of the 1-minute bar starting at that time (0 = session start)."""
+    return session.index(t)
 
 
-def index_time(i: int) -> str:
-    s = SESSION_START_SEC + int(i) * 60
-    return f"{s // 3600:02d}:{s % 3600 // 60:02d}"
+def index_time(i: int, session: Session = NSE) -> str:
+    return session.time(i)
 
 
 def ordinal_to_date(o: int) -> date:
@@ -55,6 +58,9 @@ class Bars:
     c: np.ndarray
     v: np.ndarray
     cf: np.ndarray        # close forward-filled within each day (for exits at a fixed time)
+    session: Session = NSE
+    pc: np.ndarray | None = None        # (D,) previous close of the same contract (continuous series), NaN = use the day before
+    contract: np.ndarray | None = None  # (D,) contract traded that day (continuous series), "" = unknown
 
     def slice(self, start: date | None, end: date | None) -> "Bars":
         m = np.ones(len(self.days), bool)
@@ -62,7 +68,12 @@ class Bars:
             m &= self.days >= date_to_ordinal(start)
         if end:
             m &= self.days <= date_to_ordinal(end)
-        return Bars(self.symbol, self.days[m], self.o[m], self.h[m], self.l[m], self.c[m], self.v[m], self.cf[m])
+        return Bars(self.symbol, self.days[m], self.o[m], self.h[m], self.l[m], self.c[m], self.v[m], self.cf[m],
+                    self.session, None if self.pc is None else self.pc[m],
+                    None if self.contract is None else self.contract[m])
+
+    def contract_on(self, i: int) -> str | None:
+        return (str(self.contract[i]) or None) if self.contract is not None else None
 
     @property
     def avg_price(self) -> float:
@@ -73,37 +84,64 @@ def _cache_path(symbol: str):
     return CACHE_DIR / (re.sub(r"[^A-Za-z0-9_-]", "_", symbol) + "_1m.npz")
 
 
+def _rolls_root(symbol: str) -> str | None:
+    """'MCX:GOLD-CONT' -> 'GOLD' (continuous commodity series carry roll information)."""
+    if symbol.upper().startswith("MCX:") and symbol.upper().endswith("-CONT"):
+        return symbol.split(":", 1)[1][:-5]
+    return None
+
+
 def _fingerprint(conn, symbol: str) -> str:
     n, last = conn.execute(
         "SELECT count(*), max(ts) FROM candles WHERE symbol = %s AND resolution = '1'", (symbol,)).fetchone()
-    return f"{n}|{last.isoformat() if last else ''}"
+    fp = f"v{CACHE_VERSION}|{n}|{last.isoformat() if last else ''}"
+    root = _rolls_root(symbol)
+    if root:
+        r = conn.execute("SELECT count(*), max(updated_at) FROM contract_rolls WHERE root = %s", (root,)).fetchone()
+        fp += f"|rolls {r[0]}|{r[1].isoformat() if r[1] else ''}"
+    return fp
 
 
-def _build(symbol: str, raw: np.ndarray) -> Bars:
+def _build(symbol: str, raw: np.ndarray, session: Session | None = None) -> Bars:
+    session = session or session_for(symbol)
+    T = session.bars
     if raw.size == 0:
-        empty = np.empty((0, SESSION_BARS))
-        return Bars(symbol, np.empty(0, np.int64), empty, empty, empty, empty, empty, empty)
+        empty = np.empty((0, T))
+        return Bars(symbol, np.empty(0, np.int64), empty, empty, empty, empty, empty, empty, session)
     t = raw[:, 0].astype(np.int64) + IST_OFFSET_SEC
     day = t // 86400
-    m = (t % 86400 - SESSION_START_SEC) // 60
-    ok = (m >= 0) & (m < SESSION_BARS)
+    m = (t % 86400 - session.start_min * 60) // 60
+    ok = (m >= 0) & (m < T)
     day, m, raw = day[ok], m[ok], raw[ok]
     days, inv = np.unique(day, return_inverse=True)
     counts = np.bincount(inv, minlength=len(days))
-    shape = (len(days), SESSION_BARS)
+    shape = (len(days), T)
     mats = []
     for col in range(1, 6):
         a = np.full(shape, np.nan)
         a[inv, m] = raw[:, col]
         mats.append(a)
     o, h, l, c, v = mats
-    keep = counts >= MIN_BARS_PER_DAY
+    keep = counts >= session.min_bars
     o, h, l, c, v, days = o[keep], h[keep], l[keep], c[keep], v[keep], days[keep]
     # forward-fill close along the day
-    idx = np.where(np.isfinite(c), np.arange(SESSION_BARS)[None, :], 0)
+    idx = np.where(np.isfinite(c), np.arange(T)[None, :], 0)
     np.maximum.accumulate(idx, axis=1, out=idx)
     cf = np.take_along_axis(c, idx, axis=1)
-    return Bars(symbol, days.astype(np.int64), o, h, l, c, v, cf)
+    return Bars(symbol, days.astype(np.int64), o, h, l, c, v, cf, session)
+
+
+def _attach_rolls(conn, bars: Bars) -> Bars:
+    """Contract and same-contract previous close per day, for continuous commodity series."""
+    root = _rolls_root(bars.symbol)
+    if not root or not len(bars.days):
+        return bars
+    rows = conn.execute("SELECT day, contract, prev_close FROM contract_rolls WHERE root = %s", (root,)).fetchall()
+    by_day = {date_to_ordinal(d): (k or "", pc) for d, k, pc in rows}
+    pc = np.array([by_day.get(int(d), ("", None))[1] for d in bars.days], dtype=float)
+    contract = np.array([by_day.get(int(d), ("", None))[0] for d in bars.days], dtype=object).astype(str)
+    bars.pc, bars.contract = pc, contract
+    return bars
 
 
 def load(symbol: str, start: date | None = None, end: date | None = None, conn=None) -> Bars:
@@ -118,18 +156,21 @@ def load(symbol: str, start: date | None = None, end: date | None = None, conn=N
             try:
                 with np.load(path, allow_pickle=False) as z:      # closes the file (Windows locks open files)
                     if str(z["fp"]) == fp:
-                        bars = Bars(symbol, z["days"], z["o"], z["h"], z["l"], z["c"], z["v"], z["cf"])
+                        bars = Bars(symbol, z["days"], z["o"], z["h"], z["l"], z["c"], z["v"], z["cf"],
+                                    session_for(symbol), z["pc"] if "pc" in z else None,
+                                    z["contract"] if "contract" in z else None)
             except (OSError, ValueError, KeyError):
                 bars = None                                         # unreadable cache -> rebuild
         if bars is None:
             rows = conn.execute(
                 "SELECT extract(epoch FROM ts)::bigint, open, high, low, close, volume FROM candles"
                 " WHERE symbol = %s AND resolution = '1' ORDER BY ts", (symbol,)).fetchall()
-            bars = _build(symbol, np.asarray(rows, dtype=np.float64).reshape(-1, 6))
+            bars = _attach_rolls(conn, _build(symbol, np.asarray(rows, dtype=np.float64).reshape(-1, 6)))
             CACHE_DIR.mkdir(parents=True, exist_ok=True)
             tmp = path.with_name(f"{path.stem}.{os.getpid()}.tmp.npz")   # atomic: parallel workers
+            extra = {} if bars.pc is None else {"pc": bars.pc, "contract": bars.contract}
             np.savez(tmp, fp=np.array(fp), days=bars.days, o=bars.o, h=bars.h, l=bars.l, c=bars.c,
-                     v=bars.v, cf=bars.cf)
+                     v=bars.v, cf=bars.cf, **extra)
             try:
                 os.replace(tmp, path)
             except PermissionError:          # another worker is reading/replacing it; its copy is as good
@@ -141,10 +182,13 @@ def load(symbol: str, start: date | None = None, end: date | None = None, conn=N
 
 
 def universe(conn) -> list[dict]:
-    """Symbols that have 1-minute data, with coverage."""
+    """Symbols that have 1-minute data, with coverage. The raw near / next-month commodity series that
+    continuous series are built from (category 'series') are not tradable symbols and are left out."""
     rows = conn.execute("""
-        SELECT c.symbol, i.ticker, i.name, i.category, count(*), min(c.ts), max(c.ts)
+        SELECT c.symbol, i.ticker, i.name, i.category, i.exchange, i.point_value, count(*), min(c.ts), max(c.ts)
           FROM candles c LEFT JOIN instruments i USING (symbol)
-         WHERE c.resolution = '1' GROUP BY 1, 2, 3, 4 ORDER BY 2 NULLS LAST, 1""").fetchall()
-    return [{"symbol": s, "ticker": t or s, "name": n or "", "category": cat, "bars": cnt,
-             "first": lo.isoformat(), "last": hi.isoformat()} for s, t, n, cat, cnt, lo, hi in rows]
+         WHERE c.resolution = '1' AND i.category IS DISTINCT FROM 'series'
+         GROUP BY 1, 2, 3, 4, 5, 6 ORDER BY (i.category = 'commodity') DESC NULLS LAST, 2 NULLS LAST, 1""").fetchall()
+    return [{"symbol": s, "ticker": t or s, "name": n or "", "category": cat,
+             "exchange": ex or session_for(s).name, "point_value": pv, "bars": cnt,
+             "first": lo.isoformat(), "last": hi.isoformat()} for s, t, n, cat, ex, pv, cnt, lo, hi in rows]

@@ -23,12 +23,15 @@ from psycopg.types.json import Jsonb
 
 from .config import IST, REPORT_DIR, Settings
 from .db import postgres as pg
+from .commodities import is_virtual
 from .historical import FyersApiError, HistoryFetcher, is_daily, to_rows
+from .sessions import session_for
 
 log = logging.getLogger(__name__)
 
 _RANK = {"ok": 0, "warn": 1, "fail": 2}
-SESSION_MINUTES = 375          # 09:15 -> 15:30
+SESSION_MINUTES = 375          # 09:15 -> 15:30 (NSE; MCX symbols use marketdata.sessions.MCX)
+MCX_SHORT_DAY_MINUTES = 870    # 09:00 -> 23:30 during US daylight saving (the shorter MCX day)
 PRICE_TOL = 0.011              # tolerance (in rupees) when comparing to the API
 
 
@@ -139,20 +142,22 @@ def verify_series(conn, symbol: str, resolution: str, calendar: list[date], cfg:
     # --- intraday structure
     mins = _minutes(resolution)
     if mins:
+        ses = session_for(symbol)
+        open_t, close_t = ses.start, ses.time(ses.bars)
         off = conn.execute(
-            """SELECT count(*) FILTER (WHERE t < TIME '09:15' OR t >= TIME '15:30'),
-                      count(*) FILTER (WHERE (EXTRACT(EPOCH FROM t - TIME '09:15')::int / 60) %% %s <> 0)
+            """SELECT count(*) FILTER (WHERE t < %s::time OR t >= %s::time),
+                      count(*) FILTER (WHERE (EXTRACT(EPOCH FROM t - %s::time)::int / 60) %% %s <> 0)
                  FROM (SELECT (ts AT TIME ZONE 'Asia/Kolkata')::time AS t FROM candles
                         WHERE symbol = %s AND resolution = %s) x""",
-            (mins, symbol, resolution),
+            (open_t, close_t, open_t, mins, symbol, resolution),
         ).fetchone()
         outside, misaligned = off
         rep.checks.append(Check(
             "session", "warn" if (outside or misaligned) else "ok",
-            f"{outside} bars outside 09:15-15:30, {misaligned} misaligned to {mins}m grid",
+            f"{outside} bars outside {open_t}-{close_t}, {misaligned} misaligned to {mins}m grid",
         ))
 
-        expected = math.ceil(SESSION_MINUTES / mins)
+        expected = math.ceil((SESSION_MINUTES if ses.name == "NSE" else MCX_SHORT_DAY_MINUTES) / mins)
         per_day = conn.execute(
             f"""SELECT {_ist_date()} AS d, count(*) FROM candles WHERE symbol = %s AND resolution = %s
                  GROUP BY 1 HAVING count(*) < %s ORDER BY 1""",
@@ -181,7 +186,10 @@ def verify_series(conn, symbol: str, resolution: str, calendar: list[date], cfg:
     ))
 
     # --- compare against the source
-    if fetcher and spot_days > 0:
+    if fetcher and spot_days > 0 and is_virtual(symbol):
+        rep.checks.append(Check("api_match", "ok", "skipped: continuous series built by the app from Fyers' "
+                                                   "near / next-month data (not a Fyers symbol)"))
+    elif fetcher and spot_days > 0:
         rep.checks.append(_api_match(conn, fetcher, symbol, resolution, [d for d in days if d < today], spot_days))
     return rep
 

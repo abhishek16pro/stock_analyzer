@@ -11,27 +11,31 @@ Fill rules (conservative, because 1-minute OHLC cannot tell the order of events 
   * Targets and partial levels fill exactly at the level.
   * Trailing stops and break-even moves are computed from a bar's high/low/close and apply from the
     next bar.
-  * Everything still open is closed at the close of the bar before `square_off`.
+  * Everything still open is closed at the close of the bar before the session's square-off
+    (NSE 15:15, MCX 23:15; marketdata/sessions.py).
   * Bars with no trades (NaN) are skipped: nothing happens on them.
-Results are in price points per share and in R (multiples of the initial risk). No brokerage.
+Every distance is a percentage of price (no ATR): target `tgt_pct` and partial level `part_pct` from the
+entry price; the trailing stop sits `trail_pct` % behind the best price once the trade is `trail_after_pct` %
+in profit. The stop itself comes from the setup (sl_pct % from entry).
+Results are in price points per share and in R (multiples of the initial risk = entry-to-stop distance).
+No brokerage.
 """
 from __future__ import annotations
 
 import numpy as np
 
-from ..data import minute_index
+from ...sessions import NSE
 
-SQUARE_OFF = minute_index("15:15")
+SQUARE_OFF = NSE.square_off          # NSE value; the simulators use their Bars' session (b.session.square_off)
 REASONS = ("stop", "target", "time", "eod")
 STOP, TARGET, TIME, EOD = 0, 1, 2, 3
 AGG = ("n", "wins", "pts", "gross_win", "gross_loss", "r")   # per (combination, day) aggregates
 
 
 class Book:
-    def __init__(self, C: int, D: int, P: dict, atr: np.ndarray, record: bool = False):
+    def __init__(self, C: int, D: int, P: dict, record: bool = False):
         sh = (C, D)
         self.P = P
-        self.atr = atr                                  # (1, D)
         self.pos = np.zeros(sh, np.int8)
         self.ent = np.full(sh, np.nan)
         self.stop = np.full(sh, np.nan)
@@ -51,24 +55,19 @@ class Book:
 
     # ------------------------------------------------------------ entries
 
-    def open(self, m, side, px, stop, t, target=None, meta: dict | None = None):
+    def open(self, m, side, px, stop, t, meta: dict | None = None):
         """Open positions where m is True. Returns the mask of positions actually opened
-        (stop must be on the losing side of the entry, and within max_risk ATR when set)."""
+        (the stop must be on the losing side of the entry)."""
         P = self.P
         side = np.broadcast_to(side, m.shape)
         risk = (px - stop) * side
         ok = m & np.isfinite(px) & np.isfinite(stop) & (risk > 0)
-        mr = P["max_risk"]
-        ok &= (mr <= 0) | (risk <= mr * self.atr)
         if not ok.any():
             return ok
-        if target is None:
-            tr = P["tgt_r"]
-            target = np.where(tr > 0, px + side * tr * risk, side * np.inf)
-        else:
-            ok &= np.isfinite(target) & ((target - px) * side > 0) | ~np.isfinite(target)
-        pr = P["part_r"]
-        part = np.where(pr > 0, px + side * pr * risk, np.nan)
+        tp = P["tgt_pct"]
+        target = np.where(tp > 0, px * (1 + side * tp / 100), side * np.inf)
+        pp = P["part_pct"]
+        part = np.where(pp > 0, px * (1 + side * pp / 100), np.nan)
         # a partial level at or beyond the target is meaningless
         part = np.where(np.isfinite(target) & ((part - target) * side >= 0), np.nan, part)
         for name, val in (("pos", side), ("ent", px), ("stop", stop), ("stop0", stop), ("tgt", target),
@@ -118,10 +117,10 @@ class Book:
         if tx.any():
             self._close(tx, np.broadcast_to(C, tx.shape), TIME, t)
             still &= ~tx
-        tr = P["trail_r"]
-        act = still & (tr > 0) & ((self.best - self.ent) * s >= P["trail_after"] * self.risk)
+        tp = P["trail_pct"]
+        act = still & (tp > 0) & ((self.best - self.ent) * s >= P["trail_after_pct"] / 100 * self.ent)
         if act.any():
-            new = self.best - s * tr * self.risk
+            new = self.best * (1 - s * tp / 100)
             self.stop = np.where(act, np.where(s > 0, np.fmax(self.stop, new), np.fmin(self.stop, new)), self.stop)
 
     def stop_now(self, m, t):

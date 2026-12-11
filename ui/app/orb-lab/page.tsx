@@ -9,8 +9,9 @@ import {
 import { duration, int, num, ymdhm } from "@/lib/format";
 import { useToast } from "@/components/Toast";
 import { EquityChart } from "@/components/Charts";
+import { TradeChart } from "@/components/TradeChart";
 import {
-  MetricsTable, REGIME_LABEL, SETUP_LABEL, SETUPS, barTime, missing, pctv, pf, share, shortTicker, signed, toneOf, yesNo,
+  MetricsTable, REGIME_LABEL, SETUP_LABEL, SETUPS, barTime, missing, pointNote, sessionStart, pctv, pf, share, shortTicker, signed, toneOf, yesNo,
 } from "@/components/orb2-shared";
 import OrbManual, { type ManualPreset } from "@/components/OrbManual";
 
@@ -50,8 +51,13 @@ export default function OrbLabPage() {
   const [tab, setTab] = useState<"optimise" | "manual">("optimise");
   const [preset, setPreset] = useState<ManualPreset | null>(null);
   const loadSettings: UseSettings = (sym, setup, config, source) => {
+    if (!("sl_pct" in config)) { // studies run before stops/targets/distances became % of price
+      toast(`${source} used the old ATR-based settings, which no longer exist. Re-optimise ${shortTicker(sym)} to get % settings.`);
+      return;
+    }
     const values: Record<string, number | string> = { ...config };
-    if (typeof config.last_entry === "number") values.last_entry = barTime(config.last_entry);
+    const start = sessionStart(sym);   // time settings are bar indices of the stock's session
+    for (const k of ["last_entry", "or_start"]) if (typeof config[k] === "number") values[k] = barTime(Number(config[k]), start);
     setPreset({ symbol: sym, setup, values, source, nonce: Date.now() });
     setTab("manual");
     window.scrollTo({ top: 0 });
@@ -127,7 +133,7 @@ export default function OrbLabPage() {
           <h2>Optimise</h2>
           <div className="seg" style={{ marginBottom: 8 }}>
             <button className={mode === "single" ? "on" : ""} onClick={() => setMode("single")}>One stock</button>
-            <button className={mode === "universe" ? "on" : ""} onClick={() => setMode("universe")}>Index</button>
+            <button className={mode === "universe" ? "on" : ""} onClick={() => setMode("universe")}>Index / group</button>
           </div>
           {mode === "single" ? (
             <div>
@@ -137,6 +143,7 @@ export default function OrbLabPage() {
                   <label key={s.symbol} className="chk" style={{ display: "flex", padding: "2px 0" }}>
                     <input type="radio" name="orb2-stock" checked={symbol === s.symbol} onChange={() => setSymbol(s.symbol)} />
                     <span className="ticker">{s.ticker}</span> <span className="name">{s.name}</span>
+                    {s.exchange === "MCX" && <span className="mcx-tag" title="MCX commodity futures, 09:00–23:30/23:55">MCX</span>}
                   </label>
                 ))}
                 {!shown.length && <div className="sub">No stock with 1-minute data matches. Download history on Select stocks first.</div>}
@@ -163,7 +170,8 @@ export default function OrbLabPage() {
             </div>
             {m.busy && <div className="sub">Study #{m.busy} is running. One study runs at a time.</div>}
             <div className="sub">
-              About 1–2 minutes per stock. Each stock in an index study is optimised separately; nothing is pooled across stocks.
+              About 1–2 minutes per stock, about 10 for a commodity (its day is 14½ hours). Each stock in an index study is
+              optimised separately; nothing is pooled across stocks.
             </div>
           </fieldset>
           <fieldset>
@@ -407,7 +415,12 @@ function StockReport({ studyId, symbol, riskAmount, initialSetup, onClose, onReo
         <h2>
           {shortTicker(symbol)} · ORB v2 report
           <span className="right row">
-            <span className="muted">{d.first} → {d.last} · {d.optimisation_sessions} optimisation + {d.verification_sessions} verification sessions{rep.runtime_sec ? ` · ${rep.runtime_sec}s` : ""}</span>
+            <span className="muted">
+              {d.first} → {d.last} · {d.optimisation_sessions} optimisation + {d.verification_sessions} verification sessions
+              {d.session && d.session.name !== "NSE" ? ` · ${d.session.name} ${d.session.start}–${d.session.close}, square-off ${d.session.square_off}` : ""}
+              {pointNote(d.point_value) ? ` · ${pointNote(d.point_value)}` : ""}
+              {rep.runtime_sec ? ` · ${rep.runtime_sec}s` : ""}
+            </span>
             <button className="small" disabled={!canRun} onClick={onReoptimise} title="Run a new single-stock study with the latest data">Re-optimise</button>
             <button className="small" onClick={onClose}>Close</button>
           </span>
@@ -452,7 +465,7 @@ function Recommendation({ rep }: { rep: Orb2Report }) {
           <div className="s">{good.length ? `robust / promising: ${good.join(", ")}` : "no setup held up out of sample"}</div></div>
         <div className="kpi"><div className="l">Best in verification</div><div className="v" style={{ fontSize: 16 }}>{rc.best_overall ? SETUP_LABEL[rc.best_overall as Orb2Setup] : "–"}</div>
           <div className="s">highest verification expectancy among setups with some edge</div></div>
-        <div className="kpi"><div className="l">Median ATR</div><div className="v" style={{ fontSize: 16 }}>{num(rep.data.median_atr_pts)} pts</div>
+        <div className="kpi"><div className="l">Typical day range</div><div className="v" style={{ fontSize: 16 }}>{rep.data.median_atr_pct != null ? `${num(rep.data.median_atr_pct)}%` : `${num(rep.data.median_atr_pts)} pts`}</div>
           <div className="s">avg price ₹{num(rep.data.avg_price)}</div></div>
       </div>
       <div className="table-wrap" style={{ marginTop: 10 }}>
@@ -533,7 +546,8 @@ function SetupSection({ setup, e, rb, rep, risk, studyId, symbol, onUse }: {
         </div>
       )}
 
-      <EquityAndTrades studyId={studyId} symbol={symbol} setup={setup} verifyStart={rep.data.verify_start} />
+      <EquityAndTrades studyId={studyId} symbol={symbol} setup={setup} verifyStart={rep.data.verify_start}
+        configs={{ breakout: rep.setups.breakout?.config, reversal: rep.setups.reversal?.config }} />
 
       {wf && (
         <>
@@ -674,15 +688,25 @@ function RobustnessTable({ rb }: { rb: Orb2Robustness }) {
 
 // ------------------------------------------------------------------ equity curve + trades
 
-function EquityAndTrades({ studyId, symbol, setup, verifyStart }: { studyId: number; symbol: string; setup: Orb2Setup; verifyStart: string }) {
+function EquityAndTrades({ studyId, symbol, setup, verifyStart, configs }: {
+  studyId: number; symbol: string; setup: Orb2Setup; verifyStart: string;
+  configs: Record<"breakout" | "reversal", Record<string, number> | null | undefined>;
+}) {
   const [period, setPeriod] = useState<"" | "optimisation" | "verification">("");
   const [page, setPage] = useState(0);
+  const [sel, setSel] = useState(0);              // row on this page drawn below the table; -1 = last row (after "Prev" across pages)
   const per = 50;
-  useEffect(() => setPage(0), [setup, period]);
+  useEffect(() => { setPage(0); setSel(0); }, [setup, period, symbol, studyId]);
   const q = `/api/orb2/studies/${studyId}/trades?symbol=${encodeURIComponent(symbol)}&setup=${setup}&limit=${per}&offset=${page * per}${period ? `&period=${period}` : ""}`;
   const t = usePoll<Orb2Trades>(q, 600000);
   const equity = useMemo(() => (t.data?.equity || []).map(([d, p, c, n]) => [d, p, c, n] as [string, number, number, number]), [t.data]);
   const pages = Math.max(1, Math.ceil((t.data?.total || 0) / per));
+  const rows = t.data?.rows || [];
+  const hasContract = rows.some((r) => r.contract);
+  const at = sel < 0 ? rows.length - 1 : Math.min(sel, rows.length - 1);
+  const picked = rows[at];
+  const src = (picked?.source || setup) as "breakout" | "reversal";
+  const gotoPage = (p: number, s: number) => { setPage(p); setSel(s); };
 
   return (
     <>
@@ -700,16 +724,18 @@ function EquityAndTrades({ studyId, symbol, setup, verifyStart }: { studyId: num
       <div className="table-wrap" style={{ maxHeight: 420 }}>
         <table>
           <thead>
-            <tr><th>Day</th><th>Period</th>{setup === "combined" && <th>Setup</th>}<th>Side</th><th>In</th><th>Out</th>
+            <tr><th>Day</th><th>Period</th>{setup === "combined" && <th>Setup</th>}{hasContract && <th>Contract</th>}<th>Side</th><th>In</th><th>Out</th>
               <th className="num">Entry</th><th className="num">Stop</th><th className="num">Target</th><th className="num">Exit</th><th>Reason</th>
               <th className="num">Points</th><th className="num">R</th><th className="num">MFE</th><th className="num">MAE</th><th>Regime</th></tr>
           </thead>
           <tbody>
-            {(t.data?.rows || []).map((r, i) => (
-              <tr key={`${r.day}-${r.entry_time}-${i}`}>
+            {rows.map((r, i) => (
+              <tr key={`${r.day}-${r.entry_time}-${i}`} className={`pick ${i === at ? "sel" : ""}`} onClick={() => setSel(i)}
+                title="Show this trade on the chart below">
                 <td>{r.day}</td>
                 <td className={r.period === "verification" ? "" : "muted"}>{r.period === "verification" ? "verify" : "opt"}</td>
                 {setup === "combined" && <td className="muted">{r.source}</td>}
+                {hasContract && <td className="muted">{r.contract ? shortTicker(r.contract) : "–"}</td>}
                 <td className={r.side > 0 ? "up" : "down"}>{r.side > 0 ? "long" : "short"}</td>
                 <td>{r.entry_time}</td><td>{r.exit_time}</td>
                 <td className="num">{num(r.entry)}</td><td className="num muted">{num(r.stop)}</td><td className="num muted">{num(r.target)}</td>
@@ -721,16 +747,28 @@ function EquityAndTrades({ studyId, symbol, setup, verifyStart }: { studyId: num
                 <td className="muted">{r.regime ? REGIME_LABEL[r.regime] : "–"}</td>
               </tr>
             ))}
-            {t.data && !t.data.rows.length && <tr><td colSpan={16} className="muted">No trades.</td></tr>}
+            {t.data && !t.data.rows.length && <tr><td colSpan={17} className="muted">No trades.</td></tr>}
           </tbody>
         </table>
       </div>
       <div className="pager">
-        <span>{int(t.data?.total)} trades · times are 1-minute bar starts (IST); exit time is the end of the exit bar</span>
-        <button className="small" disabled={page === 0} onClick={() => setPage(page - 1)}>Prev</button>
+        <span>{int(t.data?.total)} trades · click a row to see it on the chart below · times are 1-minute bar starts (IST); exit time is the end of the exit bar</span>
+        <button className="small" disabled={page === 0} onClick={() => gotoPage(page - 1, 0)}>Prev</button>
         <span>{page + 1} / {pages}</span>
-        <button className="small" disabled={page + 1 >= pages} onClick={() => setPage(page + 1)}>Next</button>
+        <button className="small" disabled={page + 1 >= pages} onClick={() => gotoPage(page + 1, 0)}>Next</button>
       </div>
+      {picked && (
+        <TradeChart
+          symbol={symbol}
+          trade={{ ...picked, setup: picked.source || setup }}
+          sameDay={rows.filter((r) => r.day === picked.day).map((r) => ({ ...r, setup: r.source || setup }))}
+          config={configs[src]}
+          title={`${SETUP_LABEL[src] ?? src} · ${picked.period === "verification" ? "verification" : "optimisation"} period`}
+          position={`trade ${int(page * per + at + 1)} of ${int(t.data?.total)}`}
+          onPrev={at > 0 ? () => setSel(at - 1) : page > 0 ? () => gotoPage(page - 1, -1) : undefined}
+          onNext={at + 1 < rows.length ? () => setSel(at + 1) : page + 1 < pages ? () => gotoPage(page + 1, 0) : undefined}
+        />
+      )}
     </>
   );
 }

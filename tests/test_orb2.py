@@ -45,11 +45,13 @@ def run(setup, path, **kw):
     return {k: v[m] for k, v in t.items()}
 
 
-BREAK = (100.2, 101.0, 100.1, 100.8)          # closes above 100.5 -> long at 100.8, ATR stop 0.25 -> 100.55
+BREAK = (100.2, 101.0, 100.1, 100.8)          # closes above 100.5 -> long at 100.8; 0.25% stop -> 100.548
+E = 100.8
+RISK = E * 0.0025                              # 0.252
 
 
 class Breakout(unittest.TestCase):
-    base = dict(or_min=15, sl_type=2, sl_val=0.25, tgt_r=2.0, max_trades=1)
+    base = dict(or_min=15, sl_pct=0.25, tgt_pct=0.5, max_trades=1)
 
     def test_atr_is_one(self):
         f = features.compute(make_bars([]))
@@ -58,22 +60,39 @@ class Breakout(unittest.TestCase):
     def test_target_hit(self):
         t = run(bo, [BREAK, (100.8, 101.4, 100.7, 101.2)], **self.base)
         self.assertEqual(len(t["pts"]), 1)
-        self.assertAlmostEqual(t["entry"][0], 100.8)
-        self.assertAlmostEqual(t["pts"][0], 0.5)
+        self.assertAlmostEqual(t["entry"][0], E)
+        self.assertAlmostEqual(t["stop"][0], E * (1 - 0.0025))
+        self.assertAlmostEqual(t["target"][0], E * 1.005)
+        self.assertAlmostEqual(t["exit"][0], E * 1.005)
         self.assertAlmostEqual(t["r"][0], 2.0)
 
     def test_stop_and_target_same_bar_counts_as_stop(self):
         t = run(bo, [BREAK, (100.8, 101.4, 100.5, 101.0)], **self.base)
-        self.assertAlmostEqual(t["exit"][0], 100.55)
+        self.assertAlmostEqual(t["exit"][0], E - RISK)
         self.assertAlmostEqual(t["r"][0], -1.0)
 
     def test_gap_through_stop_fills_at_open(self):
         t = run(bo, [BREAK, (100.3, 100.4, 100.2, 100.3)], **self.base)
         self.assertAlmostEqual(t["exit"][0], 100.3)
-        self.assertAlmostEqual(t["r"][0], -2.0)
+        self.assertAlmostEqual(t["r"][0], -0.5 / RISK)
+
+    def test_short_side_percentages(self):
+        t = run(bo, [(99.8, 99.9, 99.0, 99.2), (99.2, 99.3, 98.6, 98.7)], **self.base)
+        self.assertEqual(t["side"][0], -1)
+        self.assertAlmostEqual(t["stop"][0], 99.2 * 1.0025)
+        self.assertAlmostEqual(t["exit"][0], 99.2 * 0.995)            # target 0.5% below
+
+    def test_stop_does_not_depend_on_atr(self):
+        b = make_bars([BREAK])
+        b.h[:-1] += 2.0                                               # much wider warm-up days: ATR 3 instead of 1
+        b.l[:-1] -= 2.0
+        f = features.compute(b)
+        self.assertGreater(f.atr[-1], 2.5)
+        t = bo.simulate(b, f, [bo.default_combo(**self.base)], record=True).trade_table()
+        self.assertAlmostEqual(t["stop"][0], E * (1 - 0.0025))
 
     def test_wick_entry_and_same_bar_stop(self):
-        ok = run(bo, [(100.4, 100.9, 100.3, 100.6)], **{**self.base, "trig": 1, "tgt_r": 0})
+        ok = run(bo, [(100.4, 100.9, 100.3, 100.6)], **{**self.base, "trig": 1, "tgt_pct": 0})
         self.assertAlmostEqual(ok["entry"][0], 100.5)
         self.assertEqual(ok["reason"][0], 3)                         # held to square-off
         bad = run(bo, [(100.4, 100.9, 100.2, 100.6)], **{**self.base, "trig": 1})
@@ -81,37 +100,41 @@ class Breakout(unittest.TestCase):
         self.assertAlmostEqual(bad["r"][0], -1.0)
 
     def test_square_off(self):
-        t = run(bo, [BREAK], **{**self.base, "tgt_r": 0})
+        t = run(bo, [BREAK], **{**self.base, "tgt_pct": 0})
         self.assertEqual(t["reason"][0], 3)
         self.assertEqual(t["exit_t"][0], 359)                         # close of the 15:14 bar
         self.assertAlmostEqual(t["pts"][0], 0.0)
 
     def test_trailing_stop(self):
         path = [BREAK, (100.8, 101.3, 100.8, 101.2), (101.2, 101.2, 101.0, 101.1)]
-        t = run(bo, path, **{**self.base, "tgt_r": 0, "trail_r": 1.0, "trail_after": 1.0})
-        self.assertAlmostEqual(t["exit"][0], 101.05)                 # 101.3 - 1R
-        self.assertAlmostEqual(t["r"][0], 1.0)
+        t = run(bo, path, **{**self.base, "tgt_pct": 0, "trail_pct": 0.25, "trail_after_pct": 0.25})
+        self.assertAlmostEqual(t["exit"][0], 101.3 * (1 - 0.0025))   # 0.25% behind the best price
 
     def test_partial_then_breakeven(self):
         path = [BREAK, (100.8, 101.1, 100.9, 101.0), (100.9, 100.95, 100.7, 100.75)]
-        t = run(bo, path, **{**self.base, "part_r": 1.0, "part_frac": 0.5, "be": 1})
+        t = run(bo, path, **{**self.base, "part_pct": 0.25, "part_frac": 0.5, "be": 1})
         self.assertTrue(t["partial"][0])
-        self.assertAlmostEqual(t["exit"][0], 100.8)                  # break-even stop
-        self.assertAlmostEqual(t["pts"][0], 0.125)                   # half of +0.25
+        self.assertAlmostEqual(t["exit"][0], E)                      # break-even stop
+        self.assertAlmostEqual(t["pts"][0], 0.5 * E * 0.0025)        # half booked at +0.25%
 
     def test_confirmation_close(self):
-        t = run(bo, [BREAK, (100.8, 100.9, 100.6, 100.7)], **{**self.base, "confirm": 1, "tgt_r": 0})
+        t = run(bo, [BREAK, (100.8, 100.9, 100.6, 100.7)], **{**self.base, "confirm": 1, "tgt_pct": 0})
         self.assertAlmostEqual(t["entry"][0], 100.7)                  # entered on the 2nd close above
 
-    def test_pullback_entry_and_structure_stop(self):
+    def test_pullback_entry(self):
         path = [BREAK, (100.8, 100.85, 100.52, 100.6), (100.6, 100.9, 100.58, 100.85)]
-        t = run(bo, path, **{**self.base, "entry": 1, "sl_type": 6, "tgt_r": 0})
+        t = run(bo, path, **{**self.base, "entry": 1, "tgt_pct": 0})
         self.assertAlmostEqual(t["entry"][0], 100.6)                  # touch bar closes back above
-        self.assertAlmostEqual(t["stop"][0], 100.52 - 0.02)
+        self.assertAlmostEqual(t["stop"][0], 100.6 * (1 - 0.0025))
 
     def test_max_distance_skips_chasing(self):
-        far = (100.2, 101.4, 100.1, 101.3)                            # 0.8 ATR beyond the level
-        self.assertEqual(run(bo, [far], **{**self.base, "max_dist": 0.3}), {})
+        far = (100.2, 101.4, 100.1, 101.3)                            # 0.8% beyond the level
+        self.assertEqual(run(bo, [far], **{**self.base, "max_dist_pct": 0.3}), {})
+        self.assertEqual(len(run(bo, [far], **{**self.base, "max_dist_pct": 1.0})["pts"]), 1)
+
+    def test_buffer_in_percent(self):
+        self.assertEqual(run(bo, [BREAK], **{**self.base, "buf_pct": 0.5}), {})   # needs a close above 101.0025
+        self.assertEqual(len(run(bo, [BREAK], **{**self.base, "buf_pct": 0.2})["pts"]), 1)
 
     def test_no_lookahead_in_features(self):
         b = make_bars([BREAK])
@@ -128,13 +151,14 @@ REV = [BREAK, (100.8, 100.85, 100.52, 100.6), (100.6, 100.62, 100.3, 100.35)]
 
 
 class Reversal(unittest.TestCase):
-    base = dict(or_min=15, min_move=0.1, rt_tol=0.05, sl_type=0, tgt_r=2.0, max_trades=1)
+    base = dict(or_min=15, min_move_pct=0.1, rt_tol_pct=0.05, sl_pct=0.5, tgt_pct=1.0, max_trades=1)
 
     def test_failed_retest_goes_short(self):
         t = run(rv, REV + [(100.35, 100.4, 99.0, 99.1)], **self.base)
         self.assertEqual(t["side"][0], -1)
         self.assertAlmostEqual(t["entry"][0], 100.35)
-        self.assertAlmostEqual(t["stop"][0], 101.02)                  # breakout extreme + 0.02 ATR
+        self.assertAlmostEqual(t["stop"][0], 100.35 * 1.005)
+        self.assertAlmostEqual(t["exit"][0], 100.35 * 0.99)
         self.assertAlmostEqual(t["r"][0], 2.0)
 
     def test_rejection_candle_rules(self):
@@ -145,7 +169,10 @@ class Reversal(unittest.TestCase):
     def test_needs_retest_before_failure(self):
         # no retest: price stays well above the level, then one bar slices straight back inside
         no_touch = [BREAK, (100.8, 100.9, 100.7, 100.8), (100.8, 100.8, 100.3, 100.35)]
-        self.assertEqual(run(rv, no_touch, **{**self.base, "rt_tol": 0.0, "min_retests": 1}), {})
+        self.assertEqual(run(rv, no_touch, **{**self.base, "rt_tol_pct": 0.0, "min_retests": 1}), {})
+
+    def test_minimum_run_in_percent(self):
+        self.assertEqual(run(rv, REV, **{**self.base, "min_move_pct": 0.6}), {})  # ran only 0.5% past 100.5
 
     def test_two_retests_required(self):
         self.assertEqual(run(rv, REV, **{**self.base, "min_retests": 2}), {})
@@ -153,24 +180,23 @@ class Reversal(unittest.TestCase):
                (100.75, 100.76, 100.53, 100.6), (100.6, 100.62, 100.3, 100.35)]
         self.assertEqual(len(run(rv, two, **{**self.base, "min_retests": 2})["pts"]), 1)
 
-    def test_opposite_side_target(self):
-        t = run(rv, REV + [(100.35, 100.4, 99.4, 99.45)], **{**self.base, "tgt_type": 1})
-        self.assertAlmostEqual(t["exit"][0], 99.5)
+    def test_no_target_held_to_square_off(self):
+        t = run(rv, REV, **{**self.base, "tgt_pct": 0})
+        self.assertEqual(t["reason"][0], 3)
 
     def test_confirmation_bar(self):
-        t = run(rv, REV + [(100.35, 100.36, 100.2, 100.25)], **{**self.base, "confirm": 1, "tgt_r": 0,
-                                                                   "tgt_type": 2})
+        t = run(rv, REV + [(100.35, 100.36, 100.2, 100.25)], **{**self.base, "confirm": 1, "tgt_pct": 0})
         self.assertAlmostEqual(t["entry"][0], 100.25)
 
 
 class Combined(unittest.TestCase):
     def test_one_position_at_a_time(self):
-        bt = run(bo, REV, or_min=15, sl_type=1, tgt_r=0, max_trades=1)     # mid stop 100.0, held to EOD
-        rt = run(rv, REV, or_min=15, min_move=0.1, sl_type=0, tgt_r=0, tgt_type=2, max_trades=1)
+        bt = run(bo, REV, or_min=15, sl_pct=1.0, tgt_pct=0, max_trades=1)           # stop 99.79, held to EOD
+        rt = run(rv, REV, or_min=15, min_move_pct=0.1, sl_pct=0.5, tgt_pct=0, max_trades=1)
         m = combined.merge({"breakout": bt, "reversal": rt})
         self.assertEqual(list(m["setup"]), ["breakout"])                   # reversal fired while long was open
 
-        bt2 = run(bo, REV, or_min=15, sl_type=2, sl_val=0.25, tgt_r=0, max_trades=1)   # stopped on bar 17
+        bt2 = run(bo, REV, or_min=15, sl_pct=0.25, tgt_pct=0, max_trades=1)         # stopped on the retest bar
         m2 = combined.merge({"breakout": bt2, "reversal": rt})
         self.assertEqual(list(m2["setup"]), ["breakout", "reversal"])
 

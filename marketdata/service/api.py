@@ -228,10 +228,12 @@ def _quotes(symbols: list[str]) -> dict[str, dict]:
     if not symbols:
         return {}
     try:
-        pipe = _redis().pipeline(transaction=False)
+        r = _redis()
+        aliases = r.hgetall(K.ALIASES)        # continuous commodity series: ticks come from the contract it follows
+        pipe = r.pipeline(transaction=False)
         for s in symbols:
-            pipe.hgetall(K.last_tick(s))
-            pipe.hgetall(K.candle_current(s))
+            pipe.hgetall(K.last_tick(aliases.get(s, s)))
+            pipe.hgetall(K.candle_current(aliases.get(s, s)))
         res = pipe.execute()
     except redis.RedisError:
         return {}
@@ -240,6 +242,7 @@ def _quotes(symbols: list[str]) -> dict[str, dict]:
         t, c = res[2 * i], res[2 * i + 1]
         if t:
             out[s] = {
+                "contract": aliases.get(s),
                 "ltp": _num(t.get("ltp")), "ch": _num(t.get("ch")), "chp": _num(t.get("chp")),
                 "open": _num(t.get("open_price")), "high": _num(t.get("high_price")),
                 "low": _num(t.get("low_price")), "prev_close": _num(t.get("prev_close_price")),

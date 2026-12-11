@@ -77,7 +77,7 @@ Step-by-step (Python venv + npm, both kept running by PM2, UI on port 9000): see
 | Command | What it does |
 |---|---|
 | `serve [--port 8000]` | The always-on service and API used by the UI. |
-| `sync-symbols` | Download the Fyers symbol master into `instruments`. |
+| `sync-symbols` | Download the Fyers symbol masters (NSE, plus MCX futures for commodities) into `instruments`. |
 | `login [--force]` | Headless login (ID + PIN + TOTP). |
 | `init-db` | Create the tables and the TimescaleDB hypertable. |
 | `backfill [--symbols ..] [--resolutions D,1] [--start YYYY-MM-DD] [--full]` | Download history. |
@@ -124,15 +124,15 @@ Sweeps write `backtest_sweeps` and `backtest_sweep_results`. Each combination is
 
 ## ORB Lab: ORB v2 per-stock optimisation (UI: ORB Lab tab)
 
-ORB v2 lives in `marketdata/backtest/orb2/` and leaves the original ORB (`orb.py`) unchanged; that original is the baseline every report compares against. Each stock is optimised and reported **on its own**: no table or chart adds trades up across stocks. Results are in **price points per share and R** (multiples of the planned risk), with no brokerage.
+ORB v2 lives in `marketdata/backtest/orb2/`. **Every distance in its rules is a % of price** (stop and target % from entry; buffer, pullback, retest and chase limits % of the level; partial and trailing stop in %): no ATR, points or candle-based stops. It leaves the original ORB (`orb.py`) unchanged; that original is the baseline every report compares against. Each stock is optimised and reported **on its own**: no table or chart adds trades up across stocks. Results are in **price points per share and R** (multiples of the planned risk), with no brokerage.
 
 | File | Role |
 |---|---|
-| `features.py` | Causal features per minute: ATR14 / ADR20 from earlier days, running high/low, cumulative volume, efficiency ratio, volatility ratio, swing highs/lows. |
+| `features.py` | Causal features per minute: ATR14 / ADR20 from earlier days (warm-up and the report's typical day range only; no rule uses ATR), running high/low, cumulative volume, efficiency ratio, volatility ratio, swing highs/lows. |
 | `regime.py` | Regime at each minute, ranked against the same stock at the same minute over the last 60 sessions: high volatility (top 25 % range expansion), trending (top 33 % efficiency), otherwise sideways. |
-| `engine.py` | Position book shared by both setups: stop/target/partial/break-even/trailing/time exit, square-off 15:15. Same conservative fills as v1 (stop wins ties, gaps fill at the open, trailing moves from the next bar). |
-| `breakout.py` | Breakout continuation: range length, trigger (close / wick / N closes), buffer, entry (immediate, next open, pullback), volume and distance filters, 7 stop types, R targets, management, max trades per day. |
-| `reversal.py` | Reversal after a failed breakout: minimum excursion, retests, failure back inside the range, rejection candle, own stops and targets (R, opposite side of the range, none). |
+| `engine.py` | Position book shared by both setups: stop/target/partial/break-even/trailing/time exit (all %), square-off 15:15. Same conservative fills as v1 (stop wins ties, gaps fill at the open, trailing moves from the next bar). |
+| `breakout.py` | Breakout continuation: range length, trigger (close / wick / N closes), buffer, entry (immediate, pullback), volume and distance filters, stop and target in % from entry, management, max trades per day. |
+| `reversal.py` | Reversal after a failed breakout: minimum excursion, retests, failure back inside the range, rejection candle, stop and target in % from entry. |
 | `combined.py` | Both setups, one position at a time; breakout first on the same bar. |
 | `metrics.py` | Statistics (win rate, points, payoff, PF, expectancy R with a 90 % bootstrap range, drawdown, streaks, MFE/MAE, exits, half-Kelly) and the selection score. |
 | `optimize.py` | Staged optimisation per stock and setup: (1) entry rules, (2) stop × target × management, (3) filters. Score = t-statistic of daily R minus a drawdown penalty, averaged with neighbouring settings. Builds report sections A–F and the v1 baseline. |
@@ -152,7 +152,37 @@ Position size does not change points, R or win rate. Reports show ₹ at a fixed
 
 Every parameter and report number in plain words: [ORB_LAB_PARAMETERS.md](ORB_LAB_PARAMETERS.md).
 
-Tests: `python -m unittest tests.test_orb2 tests.test_orb2_manual`.
+Tests: `python -m unittest discover -s tests`.
+
+## Commodities: MCX gold and silver (`marketdata/commodities.py`, `marketdata/sessions.py`)
+
+Supported: **GOLD, GOLDM, SILVER, SILVERM**. Subscribe on **Select stocks** (category *Commodity (MCX)*, e.g. "Gold (continuous futures)") and press Download; ORB Lab then lists them with an MCX tag.
+
+MCX has no spot price, only futures that expire after about two months, and Fyers serves no expired contracts. Fyers' history API with `cont_flag=1` does return continuous data, though (probed 2026-12-10): asked for the nearest contract it gives the near-month series back to the 365-day limit (switching to the next contract after each expiry), and asked for the second contract it gives the next-month series. Three kinds of symbol are stored in `candles`, all with real (unadjusted) prices:
+
+| Symbol | Category | What it is |
+|---|---|---|
+| `MCX:GOLD-C1`, `MCX:GOLD-C2` | `series` (hidden) | Raw near-month and next-month series as Fyers serves them. Downloaded through today's 1st and 2nd listed contract. |
+| `MCX:GOLD-CONT` | `commodity` | The tradable series: per day a copy of C1 or C2. This is what you subscribe to and backtest. |
+| `MCX:GOLD26APRFUT`, … | `future` (hidden) | Real contracts from the MCX symbol master (expiry, lot). Not offered for selection. |
+
+`-C1/-C2/-CONT` rows are `virtual` in `instruments` (they don't exist at Fyers; the live stream skips them).
+
+**Which series each day** (`plan_rolls`, stored in `contract_rolls`):
+
+1. Start on C1.
+2. Roll to C2 once C2 traded more volume than C1 in the previous session (known before the day starts). This skips the illiquid last days of the expiring contract, typically 5 trading days before expiry.
+3. At expiry Fyers' labels shift (yesterday's C2 is today's C1). It is detected when the volume leader flips at least 2x overnight within a week of the root's expiry date; the series goes back to C1.
+
+`contract_rolls(root, day, label, contract, prev_close, event)` keeps, per day, the copied series, the contract name (from the expiry calendar: GOLD 5th of Feb/Apr/Jun/Aug/Oct/Dec, GOLDM 5th of every month, SILVER 5th of Mar/May/Jul/Sep/Dec, SILVERM last day of Feb/Apr/Jun/Aug/Nov), that contract's own previous close (so ATR ignores the gap between contracts) and the event (`roll` / `expiry`). Trades never span two days, so unadjusted prices don't affect points; each ORB trade records its contract.
+
+**Trading day** (`sessions.py`): NSE 09:15–15:30 (375 bars, square-off 15:15). MCX 09:00–23:30, or 23:55 in the Indian winter (895 bars, square-off **23:15**; days with fewer than 700 bars are skipped). ORB Lab can also start the opening range later (`or_start`, e.g. 18:30 for the US open); the MCX optimiser tries 09:00 and 18:30 and entry deadlines 12:00–23:00. ORB v1 (`orb.py`) stays NSE-only.
+
+**Live price** (Dashboard): Fyers streams only real contracts, so the service streams the contract `-CONT` follows today (`live_contract`: same roll rule) and publishes the mapping in Redis `md:stream:aliases`; the Dashboard shows that contract under the price. With an MCX subscription the *auto* stream window runs 09:00–23:59 instead of 09:00–15:35.
+
+**Point values** (₹ per point for one lot): GOLD 100, GOLDM 10, SILVER 30, SILVERM 5.
+
+**Updates**: the service syncs the MCX master at start (if no MCX rows exist) and every morning. MCX trades until 23:30/23:55, so the full evening session is downloaded the next morning (~08:30) together with the daily top-up. A first download (C1 + C2, 365 days of 1-minute data) takes about 1 minute per commodity; an ORB Lab optimisation takes about 10 minutes (14½-hour day).
 
 ## Fyers Standard plan limits (measured)
 
@@ -169,10 +199,10 @@ The collector sends one request every 1.3 s (`FYERS_HISTORY_INTERVAL` in `.env`;
 | Check | Meaning | Severity |
 |---|---|---|
 | integrity | low ≤ open,close ≤ high; prices > 0; volume ≥ 0; no NaN | FAIL |
-| api_match | N random stored days re-downloaded from Fyers and compared bar by bar | FAIL |
+| api_match | N random stored days re-downloaded from Fyers and compared bar by bar (skipped for the app-built commodity series) | FAIL |
 | calendar | Trading days missing, compared against the NIFTY 50 daily series, which serves as an NSE holiday calendar | WARN |
 | stale | Last candle is older than the latest trading day | WARN |
-| session | Intraday bars outside 09:15–15:30 IST or off the resolution grid | WARN |
+| session | Intraday bars outside the trading day (NSE 09:15–15:30, MCX 09:00–23:55 IST) or off the resolution grid | WARN |
 | thin_days | Intraday sessions with < 80 % of the expected bars (illiquid stock, partial download, or the Diwali Muhurat session) | WARN |
 | jumps | Close-to-close moves above 20 % (splits, bonus issues, bad prints) | WARN |
 
@@ -190,6 +220,7 @@ index_members(index_name, symbol)           -- NIFTY 50 / NEXT 50 / BANK constit
 backtest_runs, backtest_trades              -- single backtests and every simulated trade
 backtest_sweeps, backtest_sweep_results     -- optimisation grids and per-combination IS/OOS metrics
 orb2_studies, orb2_reports, orb2_trades     -- ORB Lab studies, per-stock reports and the trades of the final picks
+contract_rolls(root, day, label, contract, prev_close, event)  -- MCX continuous series: source contract per day
 ```
 
 Example:

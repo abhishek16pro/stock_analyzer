@@ -8,8 +8,9 @@ Periods (per stock, counted back from its latest session, so they grow with more
 
 Search, per setup (breakout / reversal), in three stages to limit the number of combinations:
   1. entry rules with default exits        -> top K entry variants
-  2. stops x targets x trade management    -> top K
-  3. filters (distance, risk cap, entry deadline, trades per day, direction / volume)  -> best
+  2. stop % x target % x trade management  -> top K
+  3. filters (chase distance, entry deadline, trades per day, direction / volume)  -> best
+All distances are % of price (no ATR), so the same grid fits every stock and commodity.
 Each stage ranks by a robustness score (metrics.score: t-statistic of daily R, minus a drawdown
 penalty, ineligible below a minimum trade count) blended 50/50 with the mean score of its neighbours in
 the grid (same setting, one step away on one axis) so isolated lucky settings lose to stable regions.
@@ -24,6 +25,7 @@ from datetime import date
 
 import numpy as np
 
+from ...sessions import MCX, NSE, Session
 from .. import data
 from . import breakout as bo
 from . import combined, features
@@ -46,45 +48,53 @@ SETTINGS = {
 
 # ------------------------------------------------------------------ grids
 
-def _points(atr_med: float, mult: float) -> float:
-    return round(max(0.05, round(atr_med * mult / 0.05) * 0.05), 2)
+# Session-specific axes. NSE: the opening range starts at 09:15; entry deadlines 11:15 / 12:15 / 14:30 (breakout)
+# and 12:15 / 13:30 / 14:30 (reversal). MCX (09:00-23:30/23:55): the range starts at the 09:00 open or at
+# 18:30 (US data / COMEX open, when gold and silver move most); entry deadlines from midday to 23:00.
+SESSION_AXES = {
+    "NSE": {"or_start": [0],
+            "last_entry": {"breakout": [NSE.index("11:15"), NSE.index("12:15"), NSE.index("14:30")],
+                           "reversal": [NSE.index("12:15"), NSE.index("13:30"), NSE.index("14:30")]}},
+    "MCX": {"or_start": [MCX.index("09:00"), MCX.index("18:30")],
+            "last_entry": {k: [MCX.index(t) for t in ("12:00", "15:00", "18:00", "21:00", "23:00")]
+                           for k in ("breakout", "reversal")}},
+}
+# Default entry deadline when the user's own settings start from the defaults (manual backtest).
+DEFAULT_LAST_ENTRY = {"NSE": {"breakout": "12:15", "reversal": "13:30"}, "MCX": {"breakout": "21:00", "reversal": "21:00"}}
 
 
-def grids(setup: str, atr_med: float) -> list[dict]:
+# Stop and target, % from the entry price (target 0 = none: held to stop / trail / time / square-off).
+SL_PCT = [0.25, 0.4, 0.6, 0.8, 1.0, 1.5]
+TGT_PCT = [0.5, 0.75, 1.0, 1.5, 2.0, 3.0, 0.0]
+
+
+def grids(setup: str, session: Session = NSE) -> list[dict]:
     """Stage axes. Each axis is a list of options; an option is a value or a dict of several params."""
-    mgmt = [{"part_r": 0.0, "be": 0, "trail_r": 0.0, "max_hold": 0},
-            {"part_r": 1.0, "be": 1, "trail_r": 0.0, "max_hold": 0},
-            {"part_r": 0.0, "be": 0, "trail_r": 1.0, "max_hold": 0},
-            {"part_r": 0.0, "be": 0, "trail_r": 0.0, "max_hold": 60}]
+    ax = SESSION_AXES[session.name]
+    off = {"part_pct": 0.0, "be": 0, "trail_pct": 0.0, "trail_after_pct": 0.5, "max_hold": 0}
+    mgmt = [dict(off),
+            {**off, "part_pct": 0.5, "be": 1},
+            {**off, "part_pct": 1.0, "be": 1},
+            {**off, "trail_pct": 0.5, "trail_after_pct": 0.5},
+            {**off, "trail_pct": 1.0, "trail_after_pct": 1.0},
+            {**off, "max_hold": 60}]
     if setup == "breakout":
         entry_opts = [{"trig": 0, "confirm": 0, "entry": 0}, {"trig": 0, "confirm": 1, "entry": 0},
                       {"trig": 1, "confirm": 0, "entry": 0}, {"trig": 0, "confirm": 0, "entry": 1},
                       {"trig": 1, "confirm": 0, "entry": 1}]
-        sl = [{"sl_type": 0, "sl_val": 0}, {"sl_type": 1, "sl_val": 0},
-              {"sl_type": 2, "sl_val": 0.15}, {"sl_type": 2, "sl_val": 0.25}, {"sl_type": 2, "sl_val": 0.4},
-              {"sl_type": 3, "sl_val": 0.3}, {"sl_type": 3, "sl_val": 0.6},
-              {"sl_type": 4, "sl_val": _points(atr_med, 0.2)}, {"sl_type": 4, "sl_val": _points(atr_med, 0.35)},
-              {"sl_type": 5, "sl_val": 5}, {"sl_type": 5, "sl_val": 10}, {"sl_type": 6, "sl_val": 0}]
         return [
-            {"or_min": [5, 10, 15, 20, 30, 45, 60], "entry_rule": entry_opts, "buf": [0.0, 0.05],
-             "vol_mult": [0.0, 1.5]},
-            {"stop": sl, "tgt_r": [1.0, 1.5, 2.0, 2.5, 3.0, 0.0], "mgmt": mgmt},
-            {"max_dist": [0.0, 0.2, 0.4], "max_risk": [0.0, 0.5], "last_entry": [120, 180, 315],
+            {"or_start": ax["or_start"], "or_min": [5, 10, 15, 20, 30, 45, 60], "entry_rule": entry_opts,
+             "buf_pct": [0.0, 0.05], "vol_mult": [0.0, 1.5]},
+            {"sl_pct": SL_PCT, "tgt_pct": TGT_PCT, "mgmt": mgmt},
+            {"max_dist_pct": [0.0, 0.2, 0.4], "last_entry": ax["last_entry"]["breakout"],
              "max_trades": [1, 2, 3], "direction": [0, 1, -1]},
         ]
-    sl = [{"sl_type": 0, "sl_val": 0}, {"sl_type": 1, "sl_val": 0.05}, {"sl_type": 1, "sl_val": 0.15},
-          {"sl_type": 2, "sl_val": 0.15}, {"sl_type": 2, "sl_val": 0.25}, {"sl_type": 2, "sl_val": 0.4},
-          {"sl_type": 3, "sl_val": 0.3}, {"sl_type": 4, "sl_val": _points(atr_med, 0.2)},
-          {"sl_type": 4, "sl_val": _points(atr_med, 0.35)}, {"sl_type": 5, "sl_val": 5}, {"sl_type": 5, "sl_val": 10}]
-    tgt = [{"tgt_type": 0, "tgt_r": 1.0}, {"tgt_type": 0, "tgt_r": 1.5}, {"tgt_type": 0, "tgt_r": 2.0},
-           {"tgt_type": 0, "tgt_r": 2.5}, {"tgt_type": 0, "tgt_r": 3.0}, {"tgt_type": 1, "tgt_r": 2.0},
-           {"tgt_type": 2, "tgt_r": 2.0}]
     return [
-        {"or_min": [5, 10, 15, 30, 60], "trig": [0, 1], "min_move": [0.0, 0.15], "rt_tol": [0.05, 0.15],
-         "window": [30, 90], "min_retests": [1, 2], "reject": [0, 1, 2], "confirm": [0, 1]},
-        {"stop": sl, "target": tgt, "mgmt": mgmt},
-        {"vol_mult": [0.0, 1.5], "fail_buf": [0.0, 0.05], "max_risk": [0.0, 0.5], "last_entry": [180, 255, 315],
-         "max_trades": [1, 2, 3]},
+        {"or_start": ax["or_start"], "or_min": [5, 10, 15, 30, 60], "trig": [0, 1], "min_move_pct": [0.0, 0.2],
+         "rt_tol_pct": [0.05, 0.15], "window": [30, 90], "min_retests": [1, 2], "reject": [0, 1, 2], "confirm": [0, 1]},
+        {"sl_pct": SL_PCT, "tgt_pct": TGT_PCT, "mgmt": mgmt},
+        {"vol_mult": [0.0, 1.5], "fail_buf_pct": [0.0, 0.05],
+         "last_entry": ax["last_entry"]["reversal"], "max_trades": [1, 2, 3]},
     ]
 
 
@@ -144,6 +154,8 @@ def run_trades(setup: str, b, f, combo: dict, regime_kw: dict) -> dict:
     t = book.trade_table()
     if t:
         t["date"] = b.days[t["day"]]
+        if b.contract is not None:                      # continuous commodity: futures contract traded
+            t["contract"] = b.contract[t["day"]]
     return t
 
 
@@ -171,15 +183,15 @@ def periods(b, verify_months: int, folds: int):
 
 # ------------------------------------------------------------------ pipeline
 
-def optimise_setup(setup: str, b, f, opt, fold_masks, s: dict, atr_med: float, log) -> dict:
+def optimise_setup(setup: str, b, f, opt, fold_masks, s: dict, log) -> dict:
     mod = SETUPS[setup]
-    stages = grids(setup, atr_med)
+    stages = grids(setup, b.session)
     min_full = s["min_trades"][setup]
     opt_days = opt.sum()
     windows = [("final", opt)] + [(f"fold{i + 1}", tr) for i, (tr, _) in enumerate(fold_masks)]
     min_tr = {name: max(8, int(round(min_full * m.sum() / max(opt_days, 1)))) for name, m in windows}
 
-    bases = [mod.default_combo()]
+    bases = [mod.default_combo(last_entry=b.session.index(DEFAULT_LAST_ENTRY[b.session.name][setup]))]
     allowed = {name: None for name, _ in windows}         # None = every combination of the stage
     tested = 0
     stage_tables = []
@@ -235,64 +247,57 @@ def _public(c: dict) -> dict:
 
 # ------------------------------------------------------------------ readable configuration
 
-def describe(setup: str, c: dict | None, atr_med: float) -> list[list[str]]:
+def _pct(v) -> str:
+    return f"{float(v):g}%"
+
+
+def describe(setup: str, c: dict | None, session: Session = NSE, price: float | None = None) -> list[list[str]]:
+    """The configuration as plain rules. `price` (a typical price) adds rupee examples for the % distances."""
     if not c:
         return []
-    t = lambda i: data.index_time(int(i))
+    t = lambda i: session.time(int(i))  # noqa: E731
+    sq = session.time(session.square_off)
+    ors = int(c.get("or_start", 0))
+    ex = (lambda v: f" (~{float(v) * price / 100:,.2f} pts at {price:,.0f})") if price else (lambda v: "")
     trig = "candle close beyond the level" if c["trig"] == 0 else "price trades beyond the level (wick)"
-    buf = f" + {c['buf']} ATR buffer" if c.get("buf") else ""
+    buf = f" + {_pct(c['buf_pct'])} buffer" if c.get("buf_pct") else ""
     vol = f"bar volume >= {c['vol_mult']} x opening-range average" if c.get("vol_mult") else "none"
-
-    def stop_text(names):
-        st, v = int(c["sl_type"]), c["sl_val"]
-        base = names[st]
-        if st in (2,) or (setup == "reversal" and st == 1):
-            return f"{base}: {v} x ATR (~{v * atr_med:.2f} pts today)"
-        if st == 3:
-            return f"{base}: {v}%"
-        if st == 4:
-            return f"{base}: {v} pts"
-        if st == 5:
-            return f"{base}: last {int(v)} bars"
-        return base
     mg = []
-    if c.get("part_r"):
-        mg.append(f"book {int(c['part_frac'] * 100)}% at {c['part_r']}R" + (", stop to break-even" if c.get("be") else ""))
-    if c.get("trail_r"):
-        mg.append(f"trail {c['trail_r']}R behind the best price after +{c['trail_after']}R")
+    if c.get("part_pct"):
+        mg.append(f"book {int(c['part_frac'] * 100)}% of the position at +{_pct(c['part_pct'])}"
+                  + (", then stop to break-even" if c.get("be") else ""))
+    if c.get("trail_pct"):
+        mg.append(f"trailing stop {_pct(c['trail_pct'])} behind the best price, once +{_pct(c['trail_after_pct'])} in profit")
     if c.get("max_hold"):
         mg.append(f"exit after {int(c['max_hold'])} min")
-    rows = [["Opening range duration", f"{int(c['or_min'])} min (09:15-{t(c['or_min'])})"],
+    stop = f"{_pct(c['sl_pct'])} from entry{ex(c['sl_pct'])}"
+    tgt = f"{_pct(c['tgt_pct'])} from entry{ex(c['tgt_pct'])}" if c.get("tgt_pct") else f"none (held to stop / trail / time / {sq})"
+    rows = [["Opening range duration", f"{int(c['or_min'])} min ({t(ors)}-{t(ors + c['or_min'])})"],
             ["Breakout confirmation", trig + buf + (f", then {int(c['confirm'])} more close(s) beyond" if c.get("confirm") else "")],
             ["Volume filter", vol]]
     if setup == "breakout":
         entry = "immediately on the breakout" if c["entry"] == 0 else \
-            f"after a pullback to within {c['pb_tol']} ATR of the level (max {int(c['pb_window'])} min), on the close back beyond it"
-        if c.get("max_dist"):
-            entry += f"; skip if more than {c['max_dist']} ATR beyond the level"
-        tgt = f"{c['tgt_r']}R" if c["tgt_r"] else "none (held to stop / trail / time / 15:15)"
+            (f"after a pullback to within {_pct(c['pb_tol_pct'])} of the level (max {int(c['pb_window'])} min), "
+             f"on the close back beyond it; cancelled by a close {_pct(c['pb_inval_pct'])} back inside")
+        if c.get("max_dist_pct"):
+            entry += f"; skip if more than {_pct(c['max_dist_pct'])} beyond the level"
         dirn = {0: "long and short", 1: "long only", -1: "short only"}[int(c["direction"])]
         rows += [["Entry condition", entry], ["Direction", dirn],
-                 ["Stop-loss method", stop_text(bo.SL_NAMES)],
-                 ["Target", tgt], ["Trade management", "; ".join(mg) or "none"],
+                 ["Stop-loss", stop], ["Target", tgt], ["Trade management", "; ".join(mg) or "none"],
                  ["Retest condition", "pullback entry (see entry)" if c["entry"] == 1 else "not used"],
                  ["Reversal confirmation", "n/a (continuation setup)"]]
     else:
-        tgt = {0: f"{c['tgt_r']}R", 1: "opposite side of the opening range", 2: "none"}[int(c["tgt_type"])]
         rows += [["Retest condition",
-                  f"extension >= {c['min_move']} ATR, then {int(c['min_retests'])} retest(s) within {c['rt_tol']} ATR "
-                  f"of the level, all within {int(c['window'])} min of the breakout"],
+                  f"run >= {_pct(c['min_move_pct'])} beyond the level, then {int(c['min_retests'])} retest(s) within "
+                  f"{_pct(c['rt_tol_pct'])} of the level, all within {int(c['window'])} min of the breakout"],
                  ["Reversal confirmation",
                   {0: "close back inside the range", 1: "close back inside with a rejection candle",
                    2: "close back inside with a strong rejection candle (bottom/top third)"}[int(c["reject"])]
-                  + (f" by {c['fail_buf']} ATR" if c.get("fail_buf") else "")
+                  + (f" by {_pct(c['fail_buf_pct'])}" if c.get("fail_buf_pct") else "")
                   + (", then a follow-through close" if c.get("confirm") else "")],
                  ["Entry condition", "against the breakout at the close of the " + ("confirmation" if c.get("confirm") else "failure") + " bar"],
-                 ["Stop-loss method", stop_text(rv.SL_NAMES)],
-                 ["Target", tgt], ["Trade management", "; ".join(mg) or "none"]]
-    if c.get("max_risk"):
-        rows.append(["Maximum risk", f"skip trades risking more than {c['max_risk']} ATR"])
-    rows += [["Entry window", f"until {t(c['last_entry'])}, max {int(c['max_trades'])} trade(s)/day; square-off 15:15"]]
+                 ["Stop-loss", stop], ["Target", tgt], ["Trade management", "; ".join(mg) or "none"]]
+    rows += [["Entry window", f"until {t(c['last_entry'])}, max {int(c['max_trades'])} trade(s)/day; square-off {sq}"]]
     return rows
 
 
@@ -319,18 +324,20 @@ def optimise_stock(symbol: str, settings: dict | None = None, log=None) -> tuple
                             "test": [str(data.ordinal_to_date(b.days[np.nonzero(te)[0][0]])),
                                      str(data.ordinal_to_date(b.days[np.nonzero(te)[0][-1]]))]}
                            for tr, te in fold_masks if te.any()],
-                 "median_atr_pts": round(atr_med, 2), "avg_price": round(b.avg_price, 2)},
+                 "median_atr_pts": round(atr_med, 2), "avg_price": round(b.avg_price, 2),
+                 "median_atr_pct": round(atr_med / b.avg_price * 100, 2) if b.avg_price else None,
+                 "session": b.session.public(), "point_value": _point_value(symbol)},
         "settings": {k: v for k, v in s.items() if k != "batch"},
         "setups": {},
     }
     store: dict[str, dict] = {"_records": {}}
     for setup in ("breakout", "reversal"):
-        res = optimise_setup(setup, b, f, opt, fold_masks, s, atr_med, log)
+        res = optimise_setup(setup, b, f, opt, fold_masks, s, log)
         store["_records"][setup] = {"walk_forward_picks": {k: (_public(v) if v else None) for k, v in res["final"].items()},
                                     "stages": res["records"]}
         cfg = res["final"]["final"]
         entry = {"tested_combinations": res["tested"], "stages": res["stages"], "config": _public(cfg) if cfg else None,
-                 "parameters": describe(setup, cfg, atr_med)}
+                 "parameters": describe(setup, cfg, b.session, b.avg_price)}
         if not cfg:
             entry["status"] = "no configuration met the minimum trade count"
             report["setups"][setup] = entry
@@ -403,7 +410,15 @@ def _regime_filter(t: dict, opt, ver, s) -> dict:
 
 # ------------------------------------------------------------------ baseline (ORB v1, unchanged)
 
+def _point_value(symbol: str) -> float | None:
+    """Rs per 1-point move for 1 lot (commodities), for showing results per lot."""
+    from ...commodities import point_value, root_of
+    return point_value(root_of(symbol))
+
+
 def _baseline(b, opt, ver, s) -> dict:
+    if b.session.name != "NSE":
+        return {"note": "ORB v1 only trades the NSE session, so there is no v1 baseline for this symbol."}
     from .. import orb as v1
     out = {}
     variants = {"v1_defaults": {}, "v1_nifty50_best": dict(

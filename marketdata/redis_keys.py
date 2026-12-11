@@ -8,6 +8,7 @@
   md:candles:1m                   PUBSUB  every closed 1-minute candle as JSON
   md:stream:status                HASH    streamer health (state, last_msg_at, counters)
   md:stream:symbols               SET     symbols currently subscribed
+  md:stream:aliases               HASH    app symbol -> real contract streamed for it (MCX:GOLD-CONT -> MCX:GOLD27FEBFUT)
 """
 
 
@@ -31,4 +32,5 @@ TICK_CHANNEL = "md:ticks"
 CANDLE_CHANNEL = "md:candles:1m"
 STATUS = "md:stream:status"
 SYMBOLS = "md:stream:symbols"
+ALIASES = "md:stream:aliases"     # continuous commodity series -> the contract whose ticks stand in for it
 CONTROL = "md:stream:control"   # set to "stop" to ask a running streamer to shut down gracefully

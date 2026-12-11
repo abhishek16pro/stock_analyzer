@@ -1,25 +1,37 @@
-"""Fyers symbol master -> `instruments` table, plus search for the UI."""
+"""Fyers symbol master -> `instruments` table, plus search for the UI.
+
+NSE: the cash-market master (stocks, ETFs, indices).
+MCX: futures only (options are skipped), category 'future'. They are not offered in the UI directly: users
+subscribe to the continuous series MCX:<ROOT>-CONT that marketdata/commodities.py builds from them.
+"""
 from __future__ import annotations
 
 import csv
 import io
 import logging
+from datetime import datetime
 
 import requests
 
+from .config import IST
 from .db import postgres as pg
 
 log = logging.getLogger(__name__)
 
-MASTER_URLS = {"NSE": "https://public.fyers.in/sym_details/NSE_CM.csv"}
+MASTER_URLS = {"NSE": "https://public.fyers.in/sym_details/NSE_CM.csv",
+               "MCX": "https://public.fyers.in/sym_details/MCX_COM.csv"}
+MIN_MASTER_ROWS = {"NSE": 1000, "MCX": 20}     # fewer rows = truncated download, not applied
 
 # Fyers instrument types in the CM segment (column 3 of the master)
 _TYPE_ETF = 9
 _TYPE_INDEX = 10
 _EQUITY_SERIES = {"EQ", "BE", "BZ", "E1"}
 _SME_SERIES = {"SM", "ST", "SZ"}
+# MCX master: 30 commodity futures, 11 index futures (31 / 14 are their options, skipped)
+_MCX_FUTURE_TYPES = {30, 11}
 
-CATEGORIES = ("equity", "sme", "etf", "index", "other")
+CATEGORIES = ("equity", "sme", "etf", "index", "commodity", "other")   # offered in the UI
+HIDDEN_CATEGORIES = ("future", "series")   # MCX contracts and raw commodity series: never listed for selection
 
 
 def categorize(instrument_type: int, series: str) -> str:
@@ -35,23 +47,42 @@ def categorize(instrument_type: int, series: str) -> str:
 
 
 def parse_master(text: str, exchange: str = "NSE") -> list[tuple]:
-    """Parse the headerless Fyers CSV into instrument rows."""
+    """Parse the headerless Fyers CSV into instrument rows
+    (symbol, ticker, name, series, category, type, isin, fytoken, lot, tick, exchange, expiry, root, point_value).
+    NSE rows carry None for the last three; for MCX only futures are kept (category "future")."""
     rows: dict[str, tuple] = {}
     for rec in csv.reader(io.StringIO(text)):
         if len(rec) < 14 or ":" not in rec[9]:
             continue
         symbol = rec[9].strip()
-        series = symbol.rsplit("-", 1)[1] if "-" in symbol else ""
         try:
             itype = int(rec[2])
         except ValueError:
             itype = -1
+        if exchange == "MCX":
+            if itype not in _MCX_FUTURE_TYPES or not symbol.endswith("FUT"):
+                continue
+            from .commodities import point_value
+            root = rec[13].strip()
+            expiry = _expiry(rec[8])
+            rows[symbol] = (symbol, symbol.split(":", 1)[1], rec[1].strip(), "FUT", "future", itype, None,
+                            rec[0].strip(), _int(rec[3]), _float(rec[4]), exchange, expiry, root or None,
+                            point_value(root))
+            continue
+        series = symbol.rsplit("-", 1)[1] if "-" in symbol else ""
         ticker = rec[13].strip() or symbol.split(":", 1)[1].rsplit("-", 1)[0]
         rows[symbol] = (
             symbol, ticker, rec[1].strip(), series, categorize(itype, series), itype,
-            rec[5].strip() or None, rec[0].strip(), _int(rec[3]), _float(rec[4]), exchange,
+            rec[5].strip() or None, rec[0].strip(), _int(rec[3]), _float(rec[4]), exchange, None, None, None,
         )
     return list(rows.values())
+
+
+def _expiry(epoch: str):
+    try:
+        return datetime.fromtimestamp(int(float(epoch)), IST).date()
+    except (TypeError, ValueError, OSError):
+        return None
 
 
 def _int(v):
@@ -70,30 +101,33 @@ def _float(v):
 
 _MERGE = """
 INSERT INTO instruments AS i (symbol, ticker, name, series, category, instrument_type, isin, fytoken,
-                              lot_size, tick_size, exchange, listed, updated_at)
+                              lot_size, tick_size, exchange, expiry, root, point_value, listed, updated_at)
 SELECT symbol, ticker, name, series, category, instrument_type, isin, fytoken, lot_size, tick_size,
-       exchange, TRUE, now() FROM instruments_stage
+       exchange, expiry, root, point_value, TRUE, now() FROM instruments_stage
 ON CONFLICT (symbol) DO UPDATE SET
     ticker = EXCLUDED.ticker, name = EXCLUDED.name, series = EXCLUDED.series, category = EXCLUDED.category,
     instrument_type = EXCLUDED.instrument_type, isin = EXCLUDED.isin, fytoken = EXCLUDED.fytoken,
-    lot_size = EXCLUDED.lot_size, tick_size = EXCLUDED.tick_size, listed = TRUE, updated_at = now()
+    lot_size = EXCLUDED.lot_size, tick_size = EXCLUDED.tick_size, expiry = EXCLUDED.expiry, root = EXCLUDED.root,
+    point_value = EXCLUDED.point_value, listed = TRUE, updated_at = now()
 """
 
 
 def sync(exchange: str = "NSE") -> dict:
-    """Download the symbol master and upsert it. Instruments missing from it are marked unlisted."""
+    """Download the symbol master and upsert it. Instruments missing from it are marked unlisted
+    (expired futures become unlisted; the app's own virtual commodity symbols are kept)."""
     url = MASTER_URLS[exchange]
     log.info("Downloading symbol master %s", url)
     resp = requests.get(url, timeout=60)
     resp.raise_for_status()
     rows = parse_master(resp.content.decode("utf-8", errors="replace"), exchange)
-    if len(rows) < 1000:
-        raise RuntimeError(f"Symbol master looks truncated ({len(rows)} rows); not applying")
+    if len(rows) < MIN_MASTER_ROWS[exchange]:
+        raise RuntimeError(f"{exchange} symbol master looks truncated ({len(rows)} rows); not applying")
 
     with pg.connect(retries=5) as conn, conn.cursor() as cur:
         cur.execute("""CREATE TEMP TABLE IF NOT EXISTS instruments_stage (
             symbol TEXT, ticker TEXT, name TEXT, series TEXT, category TEXT, instrument_type SMALLINT,
-            isin TEXT, fytoken TEXT, lot_size INTEGER, tick_size DOUBLE PRECISION, exchange TEXT
+            isin TEXT, fytoken TEXT, lot_size INTEGER, tick_size DOUBLE PRECISION, exchange TEXT,
+            expiry DATE, root TEXT, point_value DOUBLE PRECISION
         ) ON COMMIT DROP""")
         with cur.copy("COPY instruments_stage FROM STDIN") as copy:
             for row in rows:
@@ -101,13 +135,30 @@ def sync(exchange: str = "NSE") -> dict:
         cur.execute(_MERGE)
         cur.execute(
             "UPDATE instruments SET listed = FALSE, updated_at = now() WHERE exchange = %s AND listed"
-            " AND symbol NOT IN (SELECT symbol FROM instruments_stage)", (exchange,))
+            " AND NOT virtual AND symbol NOT IN (SELECT symbol FROM instruments_stage)", (exchange,))
         delisted = cur.rowcount
-        cur.execute("SELECT category, count(*) FROM instruments WHERE listed GROUP BY 1")
-        counts = dict(cur.fetchall())
         conn.commit()
-    log.info("Symbol master synced: %d instruments (%s), %d marked unlisted", len(rows), counts, delisted)
+    if exchange == "MCX":
+        from .commodities import ensure_symbols
+        with pg.connect() as conn:
+            ensure_symbols(conn)
+    with pg.connect() as conn:
+        counts = dict(conn.execute("SELECT category, count(*) FROM instruments WHERE listed AND exchange = %s"
+                                   " GROUP BY 1", (exchange,)).fetchall())
+    log.info("%s symbol master synced: %d instruments (%s), %d marked unlisted", exchange, len(rows), counts, delisted)
     return {"instruments": len(rows), "by_category": counts, "unlisted": delisted}
+
+
+def sync_all() -> dict:
+    """NSE (required) and MCX (best effort: a failure there must not block the stock master)."""
+    res = sync("NSE")
+    try:
+        mcx = sync("MCX")
+        res["mcx"] = mcx["instruments"]
+    except Exception as exc:
+        log.warning("MCX symbol master not updated: %s", exc)
+        res["mcx_error"] = str(exc)
+    return res
 
 
 def summary(conn) -> dict:
@@ -118,15 +169,16 @@ def summary(conn) -> dict:
     last = conn.execute("SELECT max(updated_at) FROM instruments").fetchone()[0]
     by_cat = {c: {"total": 0, "subscribed": 0} for c in CATEGORIES}
     for cat, total, sub in rows:
-        by_cat[cat] = {"total": total, "subscribed": sub}
+        if cat in by_cat:
+            by_cat[cat] = {"total": total, "subscribed": sub}
     return {"by_category": by_cat, "total": sum(v["total"] for v in by_cat.values()),
             "last_sync": last.isoformat() if last else None}
 
 
 def search(conn, q: str = "", categories: list[str] | None = None, subscribed: str = "all",
            limit: int = 100, offset: int = 0, index: str | None = None) -> tuple[int, list[dict]]:
-    where = ["i.listed"]
-    params: list = []
+    where = ["i.listed", "i.category <> ALL(%s)"]
+    params: list = [list(HIDDEN_CATEGORIES)]
     if index:
         where.append("i.symbol IN (SELECT symbol FROM index_members WHERE index_name = %s)")
         params.append(index)

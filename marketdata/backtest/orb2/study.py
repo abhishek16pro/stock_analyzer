@@ -27,6 +27,7 @@ import numpy as np
 
 from ...config import ROOT
 from ...db import postgres as pg
+from ...sessions import session_for
 from .. import data
 from . import optimize as op
 from . import regime as rg
@@ -39,8 +40,9 @@ _SRC = Path(__file__).parent
 
 def code_version() -> str:
     h = hashlib.sha1()
-    for p in sorted(_SRC.glob("*.py")) + [_SRC.parent / "data.py", _SRC.parent / "orb.py"]:
-        h.update(p.read_bytes())
+    for p in sorted(_SRC.glob("*.py")) + [_SRC.parent / "data.py", _SRC.parent / "orb.py",
+                                           _SRC.parent.parent / "sessions.py"]:
+        h.update(p.read_bytes().replace(b"\r\n", b"\n"))      # same hash on Windows (CRLF) and Linux checkouts
     return h.hexdigest()[:12]
 
 
@@ -64,6 +66,7 @@ def _worker(symbol: str, settings: dict, study_id: int):
 
 def _trade_rows(symbol: str, store: dict, vstart: str | None) -> list[tuple]:
     rows = []
+    ses = session_for(symbol)
     v_ord = data.date_to_ordinal(date.fromisoformat(vstart)) if vstart else None
     for setup, t in store.items():
         if not t or not len(t.get("day", [])):
@@ -75,12 +78,13 @@ def _trade_rows(symbol: str, store: dict, vstart: str | None) -> list[tuple]:
             reg = t.get("regime")
             rows.append((
                 symbol, setup, "verification" if v_ord is not None and d >= v_ord else "optimisation",
-                data.ordinal_to_date(d), int(t["side"][i]), data.index_time(int(t["entry_t"][i])),
-                data.index_time(int(t["exit_t"][i]) + 1), float(t["entry"][i]), _f(t["stop"][i]), _f(t["target"][i]),
+                data.ordinal_to_date(d), int(t["side"][i]), ses.time(int(t["entry_t"][i])),
+                ses.time(int(t["exit_t"][i]) + 1), float(t["entry"][i]), _f(t["stop"][i]), _f(t["target"][i]),
                 float(t["exit"][i]), REASONS[int(t["reason"][i])], bool(t["partial"][i]), float(t["pts"][i]),
                 float(t["r"][i]), _f(t["mfe"][i]), _f(t["mae"][i]),
                 rg.REGIMES[int(reg[i])] if reg is not None and np.isfinite(reg[i]) else None,
-                str(t["setup"][i]) if "setup" in t else setup))
+                str(t["setup"][i]) if "setup" in t else setup,
+                (str(t["contract"][i]) or None) if "contract" in t else None))
     return rows
 
 
@@ -197,7 +201,8 @@ class StudyManager:
             if rows:
                 with conn.cursor() as cur:
                     with cur.copy("COPY orb2_trades (study_id, symbol, setup, period, day, side, entry_time, exit_time,"
-                                  " entry, stop, target, exit, reason, partial, pts, r, mfe, mae, regime, source)"
+                                  " entry, stop, target, exit, reason, partial, pts, r, mfe, mae, regime, source,"
+                                  " contract)"
                                   " FROM STDIN") as cp:
                         for r in rows:
                             cp.write_row((sid, *r))

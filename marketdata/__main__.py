@@ -97,7 +97,17 @@ def cmd_verify(args) -> int:
 def cmd_stream(args) -> int:
     from .realtime import MarketStream
     cfg = load_settings()
-    symbols = _subscribed(args.symbols)
+    from .commodities import is_virtual, live_contract, root_of
+    from .db import postgres as pg
+    from datetime import datetime
+    symbols = set()
+    with pg.connect() as conn:
+        for s in _subscribed(args.symbols):
+            if not is_virtual(s):
+                symbols.add(s)
+            elif root_of(s) and (k := live_contract(conn, root_of(s), datetime.now(IST).date())):
+                symbols.add(k)                     # continuous series: stream the contract it follows today
+    symbols = sorted(symbols)
     stop_at = None if args.stop_at.lower() == "none" else dtime.fromisoformat(args.stop_at)
     MarketStream(cfg.tick_stream_maxlen, cfg.candle_stream_maxlen).run(symbols, stop_at=stop_at)
     return 0
@@ -138,9 +148,11 @@ def cmd_status(args) -> int:
 
 
 def cmd_sync_symbols(args) -> int:
-    from .instruments import sync
-    res = sync()
-    print(f"{res['instruments']:,} instruments synced: {res['by_category']}")
+    from .instruments import sync_all
+    res = sync_all()
+    print(f"{res['instruments']:,} NSE instruments synced: {res['by_category']}")
+    print(f"{res['mcx']:,} MCX futures synced (+ continuous Gold / Silver symbols)" if "mcx" in res
+          else f"MCX master not synced: {res.get('mcx_error')}")
     return 0
 
 

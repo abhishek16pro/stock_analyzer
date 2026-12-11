@@ -6,7 +6,7 @@ import { int } from "@/lib/format";
 // Chart colors are CSS variables (globals.css): --series-1 (blue), --neg (red), validated light + dark.
 
 /** Width of an element; a callback ref, so it also works when the element mounts after the first render. */
-function useWidth<T extends HTMLElement>() {
+export function useWidth<T extends HTMLElement>() {
   const [el, setEl] = useState<T | null>(null);
   const [w, setW] = useState(0);
   useEffect(() => {
@@ -19,7 +19,7 @@ function useWidth<T extends HTMLElement>() {
 }
 
 /** Clean axis ticks covering [lo, hi]. */
-function ticks(lo: number, hi: number, n = 5): number[] {
+export function ticks(lo: number, hi: number, n = 5): number[] {
   if (lo === hi) {
     lo -= 1;
     hi += 1;

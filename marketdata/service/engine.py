@@ -19,6 +19,7 @@ from collections import deque
 from datetime import date, datetime
 from datetime import time as dtime
 
+from .. import commodities
 from .. import instruments as instr
 from .. import subscriptions as subs
 from .. import verify
@@ -27,13 +28,16 @@ from ..config import IST, load_settings
 from ..db import postgres as pg
 from ..historical import (MIN_REQUEST_INTERVAL, FyersApiError, HistoryFetcher, backfill_series, chunk_days,
                           date_chunks)
-from ..realtime import MarketStream
+from .. import redis_keys as K
+from ..realtime import MarketStream, redis_client
 
 log = logging.getLogger(__name__)
 
 STREAM_MODES = ("auto", "on", "off")
 AUTO_STREAM_WINDOW = (dtime(9, 0), dtime(15, 35))   # IST, weekdays
-SYNC_AFTER = dtime(8, 30)                           # refresh symbol master each weekday after this
+MCX_STREAM_END = dtime(23, 59)                      # with an MCX subscription: MCX closes 23:30 / 23:55
+SYNC_AFTER = dtime(8, 30)                           # refresh symbol master each weekday after this (+ MCX top-up:
+                                                    # MCX trades until 23:30/23:55, so its full day arrives next morning)
 EOD_AFTER = dtime(15, 45)                           # incremental backfill of everything + verify
 RECONNECT_AFTER_SEC = 90
 SCHEDULE_RETRY_SEC = 15 * 60                        # cooldown before re-trying a failed scheduled task
@@ -43,9 +47,10 @@ def now_ist() -> datetime:
     return datetime.now(IST)
 
 
-def in_auto_window(t: datetime | None = None) -> bool:
+def in_auto_window(t: datetime | None = None, mcx: bool = False) -> bool:
     t = t or now_ist()
-    return t.weekday() < 5 and AUTO_STREAM_WINDOW[0] <= t.time() < AUTO_STREAM_WINDOW[1]
+    end = MCX_STREAM_END if mcx else AUTO_STREAM_WINDOW[1]
+    return t.weekday() < 5 and AUTO_STREAM_WINDOW[0] <= t.time() < end
 
 
 class Engine:
@@ -59,6 +64,8 @@ class Engine:
         self.recent: deque[dict] = deque(maxlen=30)
         self.worker_error: str | None = None
         self.stream_mode = "auto"
+        self._stream_mcx = False                 # an MCX symbol is streamed: auto window runs until 23:59
+        self._aliases: dict[str, str] | None = None
         self.stream: MarketStream | None = None
         self.stream_error: str | None = None
         self._stream_retry_at = 0.0
@@ -79,7 +86,10 @@ class Engine:
             self.stream_mode = subs.get_setting(conn, "stream_mode", "auto")
             have_instruments = conn.execute("SELECT count(*) FROM instruments").fetchone()[0]
             last_eod = subs.get_setting(conn, "last_eod")
-        if not have_instruments:
+            have_mcx = conn.execute("SELECT count(*) FROM instruments WHERE exchange = 'MCX' AND NOT virtual"
+                                    ).fetchone()[0]
+            commodities.ensure_symbols(conn)
+        if not have_instruments or not have_mcx:
             self.enqueue("sync")
         if last_eod != now_ist().date().isoformat():
             self.enqueue("catchup")   # bring every subscription up to date after downtime
@@ -155,7 +165,9 @@ class Engine:
             "last_msg_at": (datetime.fromtimestamp(s.writer.last_msg_at, IST).isoformat(timespec="seconds")
                             if s and s.writer and s.writer.last_msg_at else None),
             "error": self.stream_error,
-            "auto_window": f"{AUTO_STREAM_WINDOW[0]:%H:%M}-{AUTO_STREAM_WINDOW[1]:%H:%M} IST weekdays",
+            "auto_window": (f"{AUTO_STREAM_WINDOW[0]:%H:%M}-"
+                            f"{(MCX_STREAM_END if self._stream_mcx else AUTO_STREAM_WINDOW[1]):%H:%M} IST weekdays"
+                            + (" (MCX subscribed)" if self._stream_mcx else "")),
         }
         return {
             "worker": {"current": self.current, "queue": counts, "tasks_waiting": waiting,
@@ -212,11 +224,14 @@ class Engine:
                 self._fetcher = None   # pick up the new token
                 msg = "logged in"
             elif kind == "sync":
-                res = instr.sync()
+                res = instr.sync_all()
                 instr.sync_index_members()
                 with pg.connect() as conn:
                     subs.set_setting(conn, "last_sync", now_ist().date().isoformat())
-                msg = f"{res['instruments']} instruments"
+                    n = subs.queue_backfill(conn, subs.commodity_symbols(conn), False, "downloaded")
+                msg = (f"{res['instruments']} NSE instruments, "
+                       + (f"{res['mcx']} MCX futures" if "mcx" in res else f"MCX failed: {res.get('mcx_error')}")
+                       + (f"; {n} commodities queued for top-up" if n else ""))
             elif kind == "catchup":
                 with pg.connect() as conn:
                     n = subs.queue_backfill(conn, None, False, "downloaded")
@@ -261,12 +276,17 @@ class Engine:
         parts, ok, err = [], True, None
         try:
             fetcher = self._fetcher_for_today()
+            root = commodities.root_of(symbol)
             with pg.connect() as conn:
-                for res, start in self.settings.historical_resolutions.items():
+                if root:       # continuous commodity: near / next-month series, then rebuild
+                    self.current["detail"] = {"full": full, "commodity": root}
+                    parts.append(commodities.backfill(conn, fetcher, root, self.settings.historical_resolutions,
+                                                      now_ist().date(), full))
+                for res, start in ({} if root else self.settings.historical_resolutions).items():
                     self.current["detail"] = {"full": full, "resolution": res}
                     n = backfill_series(conn, fetcher, symbol, res, start, now_ist().date(), full)
                     parts.append(f"{res}: +{n}")
-        except FyersApiError as exc:
+        except (FyersApiError, RuntimeError) as exc:
             ok, err = False, str(exc)
         except Exception as exc:
             ok, err = False, f"{type(exc).__name__}: {exc}"
@@ -301,7 +321,9 @@ class Engine:
                 if self.stream_dirty.is_set() or time.time() - last_symbols_check > 30:
                     self.stream_dirty.clear()
                     with pg.connect() as conn:
-                        symbols = subs.active_symbols(conn)
+                        symbols, aliases = subs.stream_targets(conn, now_ist().date())
+                    self._stream_mcx = any(s.startswith("MCX:") for s in symbols)
+                    self._publish_aliases(aliases)
                     last_symbols_check = time.time()
                 self._reconcile_stream(symbols)
             except Exception as exc:
@@ -309,14 +331,31 @@ class Engine:
                 log.error("Stream manager error: %s", exc)
             self.stream_dirty.wait(2)
 
+    def _publish_aliases(self, aliases: dict[str, str]) -> None:
+        """Continuous commodity series -> the contract streamed for them; the API reads live prices through it."""
+        if aliases == self._aliases:
+            return
+        try:
+            r = redis_client()
+            pipe = r.pipeline()
+            pipe.delete(K.ALIASES)
+            if aliases:
+                pipe.hset(K.ALIASES, mapping=aliases)
+            pipe.execute()
+            self._aliases = dict(aliases)
+            log.info("Live contracts for continuous series: %s", aliases or "none")
+        except Exception as exc:                       # live prices only; never stops the stream manager
+            log.warning("Could not publish stream aliases: %s", exc)
+
     def _reconcile_stream(self, symbols: list[str]) -> None:
-        want = bool(symbols) and (self.stream_mode == "on" or (self.stream_mode == "auto" and in_auto_window()))
+        window = in_auto_window(mcx=self._stream_mcx)
+        want = bool(symbols) and (self.stream_mode == "on" or (self.stream_mode == "auto" and window))
         running = bool(self.stream and self.stream.running)
 
         if not want:
             if running:
                 log.info("Stopping stream (mode=%s, symbols=%d, in window=%s)",
-                         self.stream_mode, len(symbols), in_auto_window())
+                         self.stream_mode, len(symbols), window)
                 self.stream.stop()
             self._disconnected_since = None
             return

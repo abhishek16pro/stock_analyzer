@@ -22,6 +22,7 @@ const CATEGORY_LABEL: Record<Category, string> = {
   sme: "SME",
   etf: "ETF",
   index: "Index",
+  commodity: "Commodity (MCX)",
   other: "Bonds & other",
 };
 const PAGE_SIZE = 100;

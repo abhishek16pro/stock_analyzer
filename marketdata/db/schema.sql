@@ -57,6 +57,14 @@ CREATE TABLE IF NOT EXISTS instruments (
     updated_at      TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 CREATE INDEX IF NOT EXISTS instruments_category_idx ON instruments (category, ticker);
+-- MCX commodities (marketdata/commodities.py). Real futures contracts come from the MCX symbol master
+-- (category 'future'); per commodity root the app adds its own virtual symbols:
+--   MCX:<ROOT>-CONT  continuous series to subscribe to and backtest (category 'commodity')
+--   MCX:<ROOT>-C1/C2 Fyers' near-month / next-month continuous series it is built from (category 'series')
+ALTER TABLE instruments ADD COLUMN IF NOT EXISTS expiry DATE;                         -- futures
+ALTER TABLE instruments ADD COLUMN IF NOT EXISTS root TEXT;                           -- GOLD, SILVER, ...
+ALTER TABLE instruments ADD COLUMN IF NOT EXISTS point_value DOUBLE PRECISION;        -- Rs per 1-point move, 1 lot
+ALTER TABLE instruments ADD COLUMN IF NOT EXISTS virtual BOOLEAN NOT NULL DEFAULT FALSE; -- not a Fyers symbol
 
 -- The user's selected stocks. This is the single source of truth for what gets
 -- backfilled and streamed (no watchlist in config files).
@@ -204,3 +212,16 @@ CREATE TABLE IF NOT EXISTS orb2_trades (
     source     TEXT                    -- for combined trades: which setup produced it
 );
 CREATE INDEX IF NOT EXISTS orb2_trades_idx ON orb2_trades (study_id, symbol, setup, day);
+ALTER TABLE orb2_trades ADD COLUMN IF NOT EXISTS contract TEXT;   -- commodities: futures contract traded
+
+-- Which contract each day of a continuous commodity series (MCX:<ROOT>-CONT) comes from.
+CREATE TABLE IF NOT EXISTS contract_rolls (
+    root       TEXT    NOT NULL,       -- GOLD
+    day        DATE    NOT NULL,
+    label      TEXT    NOT NULL,       -- C1 (near month) | C2 (next month): the raw series copied that day
+    contract   TEXT,                   -- MCX:GOLD27FEBFUT (from the MCX expiry calendar)
+    prev_close DOUBLE PRECISION,       -- that contract's own close the session before (ATR ignores roll gaps)
+    event      TEXT,                   -- roll (moved to the next month on volume) | expiry (contract changed)
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    PRIMARY KEY (root, day)
+);

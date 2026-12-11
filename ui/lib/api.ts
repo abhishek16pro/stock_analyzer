@@ -4,7 +4,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 
 // ------------------------------------------------------------------ types (mirror marketdata/service/api.py)
 
-export type Category = "equity" | "sme" | "etf" | "index" | "other";
+export type Category = "equity" | "sme" | "etf" | "index" | "commodity" | "other";
 export type BackfillStatus = "none" | "pending" | "running" | "done" | "error";
 
 /** History download state as shown to the user ("none" = subscribed but not downloaded yet). */
@@ -77,6 +77,8 @@ export interface Quote {
   volume: number | null;
   ltt: number | null;
   candle: { t: number; o: number; h: number; l: number; c: number; v: number } | null;
+  /** Continuous commodity series: the futures contract whose live price is shown. */
+  contract?: string | null;
 }
 
 export interface Subscription {
@@ -182,8 +184,14 @@ export interface Orb2Study extends Omit<Orb2StudyRow, "stocks"> {
   stocks: Orb2StockRow[];
 }
 
+/** Trading session of a symbol (marketdata/sessions.py): NSE 09:15-15:30, MCX 09:00-23:30/23:55. */
+export interface Orb2Session { name: "NSE" | "MCX"; start: string; bars: number; square_off: string; square_off_index: number; close: string }
+
 export interface Orb2Meta {
-  stocks: { symbol: string; ticker: string; name: string; first: string | null; last: string | null }[];
+  stocks: {
+    symbol: string; ticker: string; name: string; first: string | null; last: string | null;
+    category?: string | null; exchange?: string | null; point_value?: number | null; // Rs per point, 1 lot (commodities)
+  }[];
   universes: Record<string, string[]>;
   settings: { verify_months: number; wf_folds: number; risk_amount: number; min_trades: Record<string, number>; [k: string]: unknown };
   busy: number | null;
@@ -230,7 +238,8 @@ export interface Orb2Report {
     first: string; last: string; sessions: number; verify_start: string;
     optimisation_sessions: number; verification_sessions: number;
     folds: { train_end: string; test: [string, string] }[];
-    median_atr_pts: number; avg_price: number;
+    median_atr_pts: number; median_atr_pct?: number | null; avg_price: number;
+    session?: Orb2Session; point_value?: number | null;
   };
   settings: Record<string, unknown> & { risk_amount: number };
   setups: Partial<Record<Orb2Setup, Orb2SetupReport>>;
@@ -257,6 +266,7 @@ export interface Orb2Trade {
   mae: number | null;
   regime: Orb2Regime | null;
   source: string;
+  contract?: string | null; // commodities: the futures contract traded that day
 }
 
 export interface Orb2Trades {
@@ -275,20 +285,20 @@ export interface Orb2ManualField {
   label: string;
   help: string;
   kind: "int" | "float" | "choice" | "time";
-  min: number | null;
-  max: number | null;
+  min: number | string | null; // "HH:MM" for time fields
+  max: number | string | null;
   step: number | null;
   options: { value: number; label: string }[] | null;
   /** Only applies when every rule holds: {other_key: [allowed values]} or {other_key: "positive"}. */
   show: Record<string, number[] | "positive"> | null;
-  /** A unit, or a unit that depends on another field: {sl_type: {"2": "ATR", ...}}. */
+  /** A unit, or a unit that depends on another field's value: {field: {"value": "unit"}}. */
   unit: string | Record<string, Record<string, string>> | null;
 }
 
 export type Orb2ManualSchema = Record<Orb2ManualSetup, {
   groups: { group: string; fields: Orb2ManualField[] }[];
   defaults: Record<string, Orb2ParamValue>;
-}>;
+}> & { session: Orb2Session };
 
 export interface Orb2ManualTrade extends Omit<Orb2Trade, "period" | "source"> { setup: string }
 
@@ -296,7 +306,8 @@ export interface Orb2ManualResult {
   symbol: string;
   data: {
     first: string; last: string; sessions: number; tradable_sessions: number; available: [string, string];
-    median_atr_pts: number | null; avg_price: number;
+    median_atr_pts: number | null; median_atr_pct?: number | null; avg_price: number;
+    session?: Orb2Session; point_value?: number | null;
   };
   risk_amount: number;
   runtime_sec: number;

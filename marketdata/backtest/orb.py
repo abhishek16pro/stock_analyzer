@@ -242,6 +242,8 @@ def _exit_scan(b: Bars, side, entry_i, stop, target, sq_i, inside_mask=None):
 
 def simulate(b: Bars, p: ORBParams) -> dict[str, np.ndarray]:
     """Run the strategy on every day of `b`. Returns column arrays, one row per trade."""
+    if b.session.name != "NSE":
+        raise ValueError(f"ORB v1 trades the NSE session only ({b.symbol} is {b.session.name}); use ORB Lab")
     D = len(b.days)
     if D == 0:
         return _empty()

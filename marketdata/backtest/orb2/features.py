@@ -6,11 +6,11 @@ and every per-day value uses only previous days. Nothing looks into the future.
 from __future__ import annotations
 
 import warnings
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 import numpy as np
 
-from ..data import SESSION_BARS, Bars
+from ..data import Bars
 
 ATR_DAYS = 14
 ADR_DAYS = 20
@@ -42,14 +42,16 @@ class Features:
     day_open: np.ndarray     # (D,) first traded price of the day
     prev_close: np.ndarray   # (D,)
     gap_pct: np.ndarray      # (D,)
-    cmax: np.ndarray         # (D, 375) running high from 09:15 to the end of bar t
-    cmin: np.ndarray         # (D, 375) running low
-    cvol: np.ndarray         # (D, 375) cumulative volume
-    er: np.ndarray           # (D, 375) efficiency ratio of the move from the open to close of bar t
-    volr: np.ndarray         # (D, 375) range so far / (ADR * sqrt(elapsed fraction of the session))
-    swing_lo: dict           # N -> (D, 375) lowest low of the N bars BEFORE bar t (bar t excluded)
-    swing_hi: dict           # N -> (D, 375) highest high of the N bars before bar t
+    cmax: np.ndarray         # (D, T) running high from the session open to the end of bar t (T = bars per session)
+    cmin: np.ndarray         # (D, T) running low
+    cvol: np.ndarray         # (D, T) cumulative volume
+    er: np.ndarray           # (D, T) efficiency ratio of the move from the open to close of bar t
+    volr: np.ndarray         # (D, T) range so far / (ADR * sqrt(elapsed fraction of the session))
+    swing_lo: dict           # N -> (D, T) lowest low of the N bars BEFORE bar t (bar t excluded)
+    swing_hi: dict           # N -> (D, T) highest high of the N bars before bar t
     valid_day: np.ndarray    # (D,) enough history for ATR / ADR
+    bars: Bars | None = None                               # the matrices (opening ranges that start later)
+    _or: dict = field(default_factory=dict, repr=False)    # (start, minutes) -> (H, L, avg volume) cache
 
 
 def compute(b: Bars) -> Features:
@@ -61,6 +63,8 @@ def compute(b: Bars) -> Features:
     first = np.argmax(np.isfinite(b.o), axis=1) if D else np.zeros(0, int)
     day_open = b.o[np.arange(D), first] if D else np.zeros(0)
     prev_close = np.concatenate([[np.nan], b.cf[:-1, -1]]) if D else np.zeros(0)
+    if b.pc is not None and D:      # continuous commodity series: the same contract's close (no roll gap)
+        prev_close = np.where(np.isfinite(b.pc), b.pc, prev_close)
     tr = np.fmax(dh, prev_close) - np.fmin(dl, prev_close)
     atr = rolling_prior_mean(tr, ATR_DAYS)
     adr = rolling_prior_mean(dh - dl, ADR_DAYS)
@@ -81,7 +85,8 @@ def compute(b: Bars) -> Features:
     path = np.cumsum(np.nan_to_num(step), axis=1)
     with np.errstate(invalid="ignore", divide="ignore"):
         er = np.where(path > 0, np.abs(cf - day_open[:, None]) / path, 0.0)
-        frac = np.sqrt((np.arange(SESSION_BARS) + 1) / SESSION_BARS)[None, :]
+        T = b.o.shape[1]
+        frac = np.sqrt((np.arange(T) + 1) / T)[None, :]
         volr = (cmax - cmin) / (adr[:, None] * frac)
 
     swing_lo, swing_hi = {}, {}
@@ -89,7 +94,7 @@ def compute(b: Bars) -> Features:
         swing_lo[n] = _prior_window(ll, n, np.minimum)
         swing_hi[n] = _prior_window(hh, n, np.maximum)
     valid = np.isfinite(atr) & np.isfinite(adr) & (atr > 0) & (adr > 0)
-    return Features(atr, adr, day_open, prev_close, gap_pct, cmax, cmin, cvol, er, volr, swing_lo, swing_hi, valid)
+    return Features(atr, adr, day_open, prev_close, gap_pct, cmax, cmin, cvol, er, volr, swing_lo, swing_hi, valid, b)
 
 
 def _prior_window(x: np.ndarray, n: int, op) -> np.ndarray:
@@ -104,11 +109,26 @@ def _prior_window(x: np.ndarray, n: int, op) -> np.ndarray:
     return out
 
 
-def opening_range(f: Features, minutes: np.ndarray):
-    """H, L and average per-bar volume of the opening range, for an array of range lengths.
-    `minutes` has shape (C,); results have shape (C, D)."""
-    i = np.asarray(minutes, int) - 1
-    H = f.cmax[:, i].T
-    L = f.cmin[:, i].T
-    vol = f.cvol[:, i].T / np.asarray(minutes, float)[:, None]
+def opening_range(f: Features, minutes: np.ndarray, starts: np.ndarray | None = None):
+    """H, L and average per-bar volume of the opening range, for arrays of range lengths and start bars
+    (0 = the session open; MCX can also start a range later, e.g. 18:30). Shapes (C,) -> (C, D)."""
+    minutes = np.asarray(minutes, int)
+    starts = np.zeros_like(minutes) if starts is None else np.asarray(starts, int)
+    if not starts.any():
+        i = minutes - 1
+        return f.cmax[:, i].T, f.cmin[:, i].T, f.cvol[:, i].T / minutes.astype(float)[:, None]
+    D = f.cmax.shape[0]
+    H, L, vol = np.empty((len(minutes), D)), np.empty((len(minutes), D)), np.empty((len(minutes), D))
+    for k, (s0, m) in enumerate(zip(starts, minutes)):
+        key = (int(s0), int(m))
+        if key not in f._or:
+            if s0 == 0:
+                f._or[key] = (f.cmax[:, m - 1], f.cmin[:, m - 1], f.cvol[:, m - 1] / m)
+            else:
+                b = f.bars
+                with warnings.catch_warnings():
+                    warnings.simplefilter("ignore", RuntimeWarning)       # minutes without trades
+                    f._or[key] = (np.nanmax(b.h[:, s0:s0 + m], axis=1), np.nanmin(b.l[:, s0:s0 + m], axis=1),
+                                  np.nansum(b.v[:, s0:s0 + m], axis=1) / m)
+        H[k], L[k], vol[k] = f._or[key]
     return H, L, vol

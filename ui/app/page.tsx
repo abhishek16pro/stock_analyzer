@@ -178,6 +178,11 @@ export default function Dashboard() {
                     </td>
                     <td className={`num ${tone(qt?.chp)}`}>
                       <b>{num(qt?.ltp)}</b>
+                      {qt?.contract && (
+                        <div className="sub" title="Live price of the futures contract this continuous series follows today">
+                          {qt.contract.replace(/^MCX:/, "").replace(/FUT$/, "")}
+                        </div>
+                      )}
                     </td>
                     <td className={`num ${tone(qt?.chp)}`}>{pct(qt?.chp)}</td>
                     <td className="num">{int(qt?.volume)}</td>

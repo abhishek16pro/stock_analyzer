@@ -155,7 +155,9 @@ class BackfillResult:
 
 
 def backfill_series(conn, fetcher: HistoryFetcher, symbol: str, resolution: str,
-                    default_start: date, end: date, full: bool = False) -> int:
+                    default_start: date, end: date, full: bool = False, source: str | None = None) -> int:
+    """Download candles for `symbol`. `source` = the Fyers symbol to request when it differs from the stored
+    symbol (commodity series: MCX:GOLD-C1 is fetched as the nearest GOLD contract with cont_flag=1)."""
     last = None if full else pg.last_ts(conn, symbol, resolution)
     start = last.astimezone(IST).date() if last else default_start
     if not is_daily(resolution):
@@ -168,14 +170,15 @@ def backfill_series(conn, fetcher: HistoryFetcher, symbol: str, resolution: str,
     total = 0
     got_data = last is not None
     chunks = list(date_chunks(start, end, chunk_days(resolution)))
-    log.info("%s [%s] fetching %s -> %s (%d request%s)%s", symbol, resolution, start, end,
-             len(chunks), "" if len(chunks) == 1 else "s", "" if last is None else " [incremental]")
+    log.info("%s [%s] fetching %s -> %s (%d request%s)%s%s", symbol, resolution, start, end,
+             len(chunks), "" if len(chunks) == 1 else "s", "" if last is None else " [incremental]",
+             f" via {source}" if source else "")
     nudges = 0   # at the depth boundary, retry the oldest chunk a day later instead of losing all of it
     for chunk_start, chunk_end in chunks:
         candles = None
         while candles is None:
             try:
-                candles = fetcher.fetch(symbol, resolution, chunk_start, chunk_end)
+                candles = fetcher.fetch(source or symbol, resolution, chunk_start, chunk_end)
             except FyersApiError as exc:
                 conn.rollback()
                 pg.log_fetch(conn, symbol, resolution, chunk_start, chunk_end, 0, "error", str(exc))
@@ -208,8 +211,19 @@ def backfill(symbols: list[str], resolutions: dict[str, date], full: bool = Fals
     end = end or datetime.now(IST).date()
     result = BackfillResult()
     fetcher = HistoryFetcher()
+    from . import commodities
     with pg.connect(retries=5) as conn:
         for symbol in symbols:
+            root = commodities.root_of(symbol)
+            if root:     # continuous commodity series: near / next-month series + rebuild
+                try:
+                    msg = commodities.backfill(conn, fetcher, root, resolutions, end, full)
+                    result.written[(symbol, "+".join(resolutions))] = 0
+                    log.info("%s: %s", symbol, msg)
+                except (FyersApiError, RuntimeError) as exc:
+                    result.errors[(symbol, "+".join(resolutions))] = str(exc)
+                    log.error("%s FAILED: %s", symbol, exc)
+                continue
             for resolution, default_start in resolutions.items():
                 key = (symbol, resolution)
                 try:

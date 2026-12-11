@@ -17,13 +17,21 @@ export const pf = (v: number | null | undefined) => (!missing(v) && Number(v) >=
 export const pctv = (v: number | null | undefined) => (missing(v) ? "–" : `${num(v)}%`);
 export const share = (v: number | null | undefined) => (missing(v) ? "–" : `${Math.round(Number(v) * 100)}%`);
 export const yesNo = (v: boolean | null | undefined) => (v === null || v === undefined ? "–" : v ? "yes" : "no");
-export const shortTicker = (s: string) => s.replace(/^NSE:/, "").replace(/-EQ$/, "");
+/** NSE:INFY-EQ -> INFY, MCX:GOLD-CONT -> GOLD, MCX:GOLD27FEBFUT -> GOLD27FEB. */
+export const shortTicker = (s: string) => s.replace(/^(NSE|MCX|BSE):/, "").replace(/-(EQ|CONT)$/, "").replace(/FUT$/, "");
 
-/** Bar index (0 = 09:15) -> HH:MM. */
-export const barTime = (i: number) => {
-  const m = 9 * 60 + 15 + Math.round(i);
+/** Bar index -> HH:MM. Bar 0 is the session open: 09:15 on NSE (default), 09:00 on MCX. */
+export const barTime = (i: number, start = "09:15") => {
+  const m = Number(start.slice(0, 2)) * 60 + Number(start.slice(3, 5)) + Math.round(i);
   return `${String(Math.floor(m / 60)).padStart(2, "0")}:${String(m % 60).padStart(2, "0")}`;
 };
+
+/** Session open of a symbol: MCX commodities 09:00, NSE 09:15. */
+export const sessionStart = (symbol: string) => (symbol.startsWith("MCX:") ? "09:00" : "09:15");
+
+/** "1 point = Rs 100 per lot" style note for commodities (null for stocks). */
+export const pointNote = (pv: number | null | undefined) =>
+  pv ? `1 point = ₹${new Intl.NumberFormat("en-IN").format(pv)} per lot` : null;
 
 // metric rows for the optimisation / verification comparison
 export const ROWS: [string, (m: Orb2Metrics, risk: number) => string, ((m: Orb2Metrics) => number | null | undefined)?][] = [
