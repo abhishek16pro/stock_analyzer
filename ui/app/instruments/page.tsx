@@ -43,7 +43,7 @@ const tickerOf = (symbol: string) => symbol.replace(/^[^:]*:/, "").replace(/-[A-
 export default function InstrumentsPage() {
   const toast = useToast();
   const { status, reload: reloadStatus } = useStatus();
-  const [cats, setCats] = useState<Category[]>(["equity"]);
+  const [cats, setCats] = useState<Category[]>(["equity", "commodity"]);   // commodities: only gold / silver rows
   const [query, setQuery] = useState("");
   const [q, setQ] = useState("");
   const [subscribed, setSubscribed] = useState<"all" | "yes" | "no">("no");

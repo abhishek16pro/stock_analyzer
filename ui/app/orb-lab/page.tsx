@@ -740,7 +740,7 @@ function EquityAndTrades({ studyId, symbol, setup, verifyStart, configs }: {
                 <td>{r.entry_time}</td><td>{r.exit_time}</td>
                 <td className="num">{num(r.entry)}</td><td className="num muted">{num(r.stop)}</td><td className="num muted">{num(r.target)}</td>
                 <td className="num">{num(r.exit)}</td>
-                <td className="muted">{r.reason === "eod" ? "15:15 close" : r.reason}{r.partial ? " · partial" : ""}</td>
+                <td className="muted">{r.reason === "eod" ? `${symbol.startsWith("MCX:") ? "23:15" : "15:15"} close` : r.reason}{r.partial ? " · partial" : ""}</td>
                 <td className={`num ${toneOf(r.pts)}`}>{signed(r.pts)}</td>
                 <td className={`num ${toneOf(r.r)}`}>{signed(r.r)}</td>
                 <td className="num muted">{num(r.mfe)}</td><td className="num muted">{num(r.mae)}</td>
