@@ -145,24 +145,24 @@ class ManualMcxTests(unittest.TestCase):
     def test_schema_uses_mcx_day(self):
         sch = manual.schema(MCX)
         self.assertEqual(sch["session"]["square_off"], "23:15")
-        d = sch["breakout"]["defaults"]
+        d = sch["orb"]["defaults"]
         self.assertEqual((d["or_start"], d["last_entry"]), ("09:00", "21:00"))
-        le = next(f for g in sch["breakout"]["groups"] for f in g["fields"] if f["key"] == "last_entry")
+        le = next(f for g in sch["orb"]["groups"] for f in g["fields"] if f["key"] == "last_entry")
         self.assertEqual(le["max"], "23:14")
 
     def test_evening_range(self):
-        c = manual.clean("breakout", {"or_start": "18:30", "or_min": 15, "last_entry": "22:00"}, MCX)
+        c = manual.clean("orb", {"or_start": "18:30", "or_min": 15, "last_entry": "22:00"}, MCX)
         self.assertEqual((c["or_start"], c["last_entry"]), (570, MCX.index("22:00")))
 
     def test_mcx_time_errors(self):
         for bad in ({"last_entry": "23:20"}, {"or_start": "23:10", "or_min": 15},
                     {"or_start": "21:00", "or_min": 15, "last_entry": "21:00"}):
             with self.assertRaises(ValueError, msg=bad):
-                manual.clean("breakout", bad, MCX)
+                manual.clean("orb", bad, MCX)
 
     def test_evening_times_rejected_on_nse(self):
         with self.assertRaises(ValueError):
-            manual.clean("breakout", {"last_entry": "22:00"}, NSE)
+            manual.clean("orb", {"last_entry": "22:00"}, NSE)
 
 
 if __name__ == "__main__":

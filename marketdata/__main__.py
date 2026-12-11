@@ -239,7 +239,7 @@ def cmd_orb2(args) -> int:
             return
         rb = rep["robustness"]
         parts = []
-        for k in ("breakout", "reversal", "combined"):
+        for k in rep["setups"]:
             e = rep["setups"].get(k, {})
             o, v = e.get("optimisation", {}), e.get("verification", {})
             parts.append(f"{k[:4]} {o.get('expectancy_r')}R/{o.get('trades')} -> {v.get('expectancy_r')}R/{v.get('trades')}"

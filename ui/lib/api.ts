@@ -111,7 +111,8 @@ export interface CredentialField {
 
 // ------------------------------------------------------------------ ORB v2 / ORB Lab (mirror marketdata/service/orb2_api.py)
 
-export type Orb2Setup = "breakout" | "reversal" | "combined";
+/** "orb" = breakout + reversal as one strategy on one opening range; the others only exist in older studies. */
+export type Orb2Setup = "orb" | "breakout" | "reversal" | "combined";
 export type Orb2Regime = "trending" | "sideways" | "high_vol";
 export type Orb2Period = "optimisation" | "verification";
 
@@ -173,6 +174,7 @@ export interface Orb2StockRow {
   error?: string | null;
   suitability?: string;
   best_overall?: Orb2Setup | null;
+  orb?: { verdict: string | null; opt: Orb2Brief; ver: Orb2Brief; wf_exp_r: number | null };
   breakout?: { verdict: string | null; opt: Orb2Brief; ver: Orb2Brief; wf_exp_r: number | null };
   reversal?: { verdict: string | null; opt: Orb2Brief; ver: Orb2Brief; wf_exp_r: number | null };
   combined?: { verdict: string | null; opt: Orb2Brief; ver: Orb2Brief; wf_exp_r: number | null };
@@ -204,14 +206,15 @@ export interface Orb2SetupReport extends Partial<PeriodPair> {
   config?: Record<string, number> | null;
   parameters?: [string, string][];
   tested_combinations?: number;
-  stages?: { stage: number; combinations: number; top: { config: Record<string, number>; score: number; trades: number; exp_r: number; pf: number; net_pts: number }[] }[];
+  stages?: { stage: number; combinations: number; name?: string; top: { config: Record<string, number>; score: number; trades: number; exp_r: number; pf: number; net_pts: number }[] }[];
   regimes?: { optimisation: Partial<Record<Orb2Regime, Orb2Metrics>>; verification: Partial<Record<Orb2Regime, Orb2Metrics>> };
   regime_filter?: PeriodPair & { allowed: Orb2Regime[]; rule: string };
   walk_forward?: { combined_test_windows: Orb2Metrics; folds: (Orb2Metrics & { fold: number; same_as_final?: boolean })[] };
-  // combined only
+  // breakout vs reversal trades inside the strategy ("orb"; older "combined" too)
+  by_setup?: Record<string, PeriodPair>;
+  // older "combined" only
   parts?: string[];
   rules?: string;
-  by_setup?: Record<string, PeriodPair>;
 }
 
 export interface Orb2Robustness {
@@ -277,7 +280,7 @@ export interface Orb2Trades {
 
 // ORB Lab "Backtest my settings" (marketdata/backtest/orb2/manual.py)
 
-export type Orb2ManualSetup = "breakout" | "reversal";
+export type Orb2ManualSetup = "orb";
 export type Orb2ParamValue = number | string; // numbers, or "HH:MM" for time fields
 
 export interface Orb2ManualField {
@@ -300,7 +303,8 @@ export type Orb2ManualSchema = Record<Orb2ManualSetup, {
   defaults: Record<string, Orb2ParamValue>;
 }> & { session: Orb2Session };
 
-export interface Orb2ManualTrade extends Omit<Orb2Trade, "period" | "source"> { setup: string }
+/** setup: "breakout" or "reversal" (which kind of trade inside the strategy); kind: "breakout", "back inside" or "stop-and-reverse". */
+export interface Orb2ManualTrade extends Omit<Orb2Trade, "period" | "source"> { setup: string; kind?: string | null }
 
 export interface Orb2ManualResult {
   symbol: string;
@@ -320,6 +324,7 @@ export interface Orb2ManualResult {
     rules?: [string, string][];
     config?: Record<string, Orb2ParamValue>;
     money?: Partial<Record<SectorPeriod, SectorMoney>>; // sector studies: return %, Rs, after costs
+    by_setup?: Record<string, Orb2Metrics>;              // breakout vs reversal trades inside the strategy
   }>>;
   cost_pct?: number;                     // round-trip costs taken off every trade (sector studies)
   capital?: number | null;               // Rs per trade (sector studies)
@@ -361,7 +366,7 @@ export interface SectorStudy extends Omit<SectorStudyRow, "cost_pct" | "ranked">
   ranking: SectorRankRow[] | null; ranking_partial?: boolean;
   tickers: Record<string, string>;
   results: Record<string, { configs: Record<string, Record<string, number>>; validation: Partial<Record<Orb2Setup, Record<string, SectorCell>>> }>;
-  primaries: Record<string, { status: string; error: string | null; parameters: Record<"breakout" | "reversal", [string, string][] | null> }>;
+  primaries: Record<string, { status: string; error: string | null; parameters: Record<string, [string, string][] | null> }>;
   rules: { min_trades: number; ratings: { name: string; profitable_share: number; verification_share: number; median_positive: boolean }[] };
   settings: { verify_months?: number };
   code_version: string | null;

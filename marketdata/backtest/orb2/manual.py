@@ -1,6 +1,7 @@
-"""ORB Lab "Backtest my settings": run the user's own breakout / reversal settings on a stock's history.
+"""ORB Lab "Backtest my settings": run the user's own settings of the ORB strategy (breakout + reversal on one
+opening range, unified.py) on a stock's history.
 
-No optimisation and no hold-out period: one configuration per setup, simulated over every stored session
+No optimisation and no hold-out period: one configuration, simulated over every stored session
 (or a chosen date range), with the same engine, fills and statistics as the optimiser. Points and R, no costs.
 
 `schema(session)` describes every parameter for the UI form (label, help, type, allowed values, default, and when
@@ -19,15 +20,14 @@ import numpy as np
 
 from ...sessions import NSE, Session, session_for
 from .. import data
-from . import breakout as bo
-from . import combined, features
+from . import features
 from . import metrics as mt
 from . import optimize as op
 from . import regime as rg
-from . import reversal as rv
+from . import unified as un
 from .engine import REASONS
 
-SETUPS = {"breakout": bo, "reversal": rv}
+SETUPS = {"orb": un}
 TIME_LO = {"or_start": 0, "last_entry": 1}       # earliest bar for each time field
 
 
@@ -76,83 +76,73 @@ def _management() -> list[dict]:
            kind="int", hi=375, step=1, unit="min"),
         _f("last_entry", "No new trades after", "Latest time a new trade can be opened. Open trades are still closed at {sq}.",
            kind="time"),
-        _f("max_trades", "Max trades per day", "After a trade closes a new signal is needed for the next one.",
+        _f("max_trades", "Max trades per day", "Breakout and reversal trades together, one at a time. After a trade closes "
+           "a new signal is needed for the next one.",
            kind="int", lo=1, hi=20, step=1),
     ]
 
 
-BREAKOUT_FIELDS = [
+_ON_OFF = _opts({1: "on", 0: "off"})
+
+ORB_FIELDS = [
     {"group": "Opening range & breakout", "fields": [
         _f("or_start", "Opening range starts at", "Start of the opening range. {start} = the market open; on MCX a later "
            "range such as 18:30 (US session) is also possible.", kind="time"),
-        _f("or_min", "Opening range (minutes)", "Minutes from the range start that make the range. 15 = high/low of {start}-{start15}.",
-           kind="int", lo=1, hi=240, step=1, unit="min"),
+        _f("or_min", "Opening range (minutes)", "Minutes from the range start that make the range, used by both breakout and "
+           "reversal trades. 15 = high/low of {start}-{start15}.", kind="int", lo=1, hi=240, step=1, unit="min"),
         _f("trig", "Breakout trigger", "Close: a 1-minute candle must close beyond the range. Wick: price only has to trade beyond it.",
            kind="choice", options=_opts({0: "candle close", 1: "wick (price touches)"})),
         _f("buf_pct", "Buffer beyond the range (%)", "Extra distance beyond the range high/low, in % of that price, before it "
            "counts as a breakout. 0 = none.", hi=5, step=0.01, unit="%"),
-        _f("confirm", "Extra confirming closes", "Further candle closes beyond the level needed before entering (close trigger, immediate entry).",
-           kind="int", hi=10, step=1, show={"trig": [0], "entry": [0]}),
-        _f("vol_mult", "Volume filter (x OR average)", "Breakout candle volume must be at least this many times the average opening-range candle. 0 = off.",
-           hi=20, step=0.1, unit="x"),
     ]},
-    {"group": "Entry", "fields": [
+    {"group": "Breakout trades", "fields": [
+        _f("brk", "Breakout trades", "Trade in the direction of the breakout. Off = breakouts are only watched, for the reversal.",
+           kind="choice", options=_ON_OFF),
         _f("entry", "Entry", "Immediately on the breakout, or wait for a pullback to the level and enter when price closes beyond it again.",
-           kind="choice", options=_opts({0: "immediately", 1: "after a pullback"})),
+           kind="choice", options=_opts({0: "immediately", 1: "after a pullback"}), show={"brk": [1]}),
+        _f("confirm", "Extra confirming closes", "Further candle closes beyond the level needed before entering (close trigger, immediate entry).",
+           kind="int", hi=10, step=1, show={"brk": [1], "trig": [0], "entry": [0]}),
         _f("pb_tol_pct", "Pullback: how close to the level (%)", "Price must come back to within this % of the level.",
-           hi=5, step=0.01, unit="%", show={"entry": [1]}),
+           hi=5, step=0.01, unit="%", show={"brk": [1], "entry": [1]}),
         _f("pb_window", "Pullback: wait up to (minutes)", "Give up if no pullback happens within this time.",
-           kind="int", lo=1, hi=375, step=1, unit="min", show={"entry": [1]}),
+           kind="int", lo=1, hi=375, step=1, unit="min", show={"brk": [1], "entry": [1]}),
         _f("pb_inval_pct", "Pullback: cancel if back inside by (%)", "Cancel the setup if price closes this % back inside the range.",
-           hi=10, step=0.01, unit="%", show={"entry": [1]}),
+           hi=10, step=0.01, unit="%", show={"brk": [1], "entry": [1]}),
+        _f("vol_mult", "Volume filter (x OR average)", "Breakout candle volume must be at least this many times the average "
+           "opening-range candle. 0 = off. A breakout skipped by this filter can still give a reversal.",
+           hi=20, step=0.1, unit="x", show={"brk": [1]}),
         _f("max_dist_pct", "Don't chase beyond (%)", "Skip the trade if the entry is more than this % beyond the level. 0 = no limit.",
-           hi=20, step=0.05, unit="%"),
-        _f("direction", "Direction", "Which breakouts to trade.",
-           kind="choice", options=_opts({0: "long and short", 1: "long only", -1: "short only"})),
+           hi=20, step=0.05, unit="%", show={"brk": [1]}),
+        _f("direction", "Direction", "Which breakouts to trade (reversal trades can go either way).",
+           kind="choice", options=_opts({0: "long and short", 1: "long only", -1: "short only"}), show={"brk": [1]}),
     ]},
-    *_stop_target(),
-    {"group": "Trade management", "fields": _management()},
-]
-
-REVERSAL_FIELDS = [
-    {"group": "Opening range & breakout", "fields": [
-        _f("or_start", "Opening range starts at", "Start of the opening range. {start} = the market open; on MCX a later "
-           "range such as 18:30 (US session) is also possible.", kind="time"),
-        _f("or_min", "Opening range (minutes)", "Minutes from the range start that make the range.",
-           kind="int", lo=1, hi=240, step=1, unit="min"),
-        _f("trig", "Breakout trigger", "How the first breakout is detected.",
-           kind="choice", options=_opts({0: "candle close", 1: "wick (price touches)"})),
-        _f("buf_pct", "Buffer beyond the range (%)", "Extra distance beyond the range high/low, in % of that price, before it "
-           "counts as a breakout.", hi=5, step=0.01, unit="%"),
-    ]},
-    {"group": "Retest & failure", "fields": [
-        _f("min_move_pct", "Minimum run beyond the level (%)", "How far price must travel past the level, in %, before a "
-           "reversal counts. 0 = any.", hi=10, step=0.01, unit="%"),
+    {"group": "Reversal trades", "fields": [
+        _f("rev", "Reversal trades", "Trade against a failed breakout: (1) straight after a breakout trade is stopped out with "
+           "price back inside the range, at that candle's close; (2) when no trade is open and a candle closes back inside "
+           "the range after a breakout (conditions below).", kind="choice", options=_ON_OFF),
+        _f("min_move_pct", "Minimum run beyond the level (%)", "How far price must first travel past the level, in %, before a "
+           "close back inside counts. 0 = any.", hi=10, step=0.01, unit="%", show={"rev": [1]}),
+        _f("min_retests", "Retests needed", "Separate returns to near the level before the close back inside. 0 = none needed.",
+           kind="int", hi=10, step=1, show={"rev": [1]}),
         _f("rt_tol_pct", "Retest: how close to the level (%)", "Price must come back to within this % of the level to count as a retest.",
-           hi=5, step=0.01, unit="%"),
-        _f("min_retests", "Retests needed", "Separate retests needed before the failure. 0 = none needed.",
-           kind="int", hi=10, step=1),
-        _f("window", "Whole setup within (minutes)", "Breakout, retest and failure must all happen within this time, else the setup is dropped.",
-           kind="int", lo=1, hi=375, step=1, unit="min"),
-        _f("fail_buf_pct", "Failure: close back inside by (%)", "How far back inside the range, in %, the failure candle must close.",
-           hi=5, step=0.01, unit="%"),
-        _f("reject", "Rejection candle", "Extra condition on the failure candle.", kind="choice",
+           hi=5, step=0.01, unit="%", show={"rev": [1]}),
+        _f("fail_buf_pct", "Close back inside by (%)", "How far back inside the range, in %, the candle must close.",
+           hi=5, step=0.01, unit="%", show={"rev": [1]}),
+        _f("reject", "Rejection candle", "Extra condition on the candle that closes back inside.", kind="choice",
            options=_opts({0: "any close back inside", 1: "candle closes against the breakout",
-                          2: "strong rejection (closes in the far third)"})),
-        _f("confirm", "Wait for follow-through candle", "Enter one candle later, only if it continues in the reversal direction.",
-           kind="choice", options=_opts({0: "no", 1: "yes"})),
-        _f("vol_mult", "Volume filter (x OR average)", "Failure candle volume must be at least this many times the average opening-range candle. 0 = off.",
-           hi=20, step=0.1, unit="x"),
+                          2: "strong rejection (closes in the far third)"}), show={"rev": [1]}),
+        _f("rev_confirm", "Wait for follow-through candle", "Enter one candle later, only if it closes further in the reversal direction.",
+           kind="choice", options=_opts({0: "no", 1: "yes"}), show={"rev": [1]}),
     ]},
     *_stop_target(),
     {"group": "Trade management", "fields": _management()},
 ]
 
-FIELDS = {"breakout": BREAKOUT_FIELDS, "reversal": REVERSAL_FIELDS}
+FIELDS = {"orb": ORB_FIELDS}
 MINUTE_LIMITS = ("max_hold", "pb_window", "window")      # at most one session long
 
 # Ready-made starting points, so the form never starts empty (NSE; see defaults_for).
-DEFAULTS = {"breakout": {**bo.DEFAULTS}, "reversal": {**rv.DEFAULTS}}
+DEFAULTS = {"orb": {**un.DEFAULTS}}
 
 
 def defaults_for(setup: str, session: Session = NSE) -> dict:
@@ -247,8 +237,10 @@ def clean(setup: str, raw: dict | None, session: Session = NSE) -> dict:
     elif cfg["last_entry"] <= cfg["or_start"] + cfg["or_min"]:
         errors.append("'No new trades after' must be later than the end of the opening range "
                       f"({session.time(int(cfg['or_start'] + cfg['or_min']))})")
-    if setup == "breakout" and cfg["trig"] == 1:
+    if cfg["trig"] == 1:
         cfg["confirm"] = 0.0  # extra confirming closes only apply to close breakouts
+    if not (cfg["brk"] or cfg["rev"]):
+        errors.append("Turn on breakout trades, reversal trades or both")
     if errors:
         raise ValueError("; ".join(errors))
     return cfg
@@ -266,6 +258,7 @@ def _trades_out(t: dict, setup: str, session: Session = NSE) -> list[dict]:
         out.append({
             "day": str(data.ordinal_to_date(int(t["date"][i]))),
             "setup": str(t["setup"][i]) if "setup" in t else setup,
+            "kind": un.KINDS[int(t["kind"][i])] if "kind" in t and np.isfinite(t["kind"][i]) else None,
             "contract": (str(t["contract"][i]) or None) if "contract" in t else None,
             "side": int(t["side"][i]),
             "entry_time": session.time(int(t["entry_t"][i])),
@@ -344,8 +337,7 @@ def day_chart(symbol: str, day: date) -> dict:
 def run(symbol: str, configs: dict[str, dict], risk_amount: float = 1000.0,
         start: date | None = None, end: date | None = None, cost_pct: float = 0.0,
         capital: float | None = None, split: date | None = None) -> dict:
-    """configs: {"breakout": cleaned cfg, "reversal": cleaned cfg} (one or both; cleaned with the symbol's session).
-    Both -> also "combined". cost_pct: round-trip costs taken off every trade (sector studies); capital adds the
+    """configs: {"orb": cleaned cfg} (cleaned with the symbol's session). cost_pct: round-trip costs taken off every trade (sector studies); capital adds the
     money view (return %, Rs, after costs) per setup: {"full"}, plus {"optimisation", "verification"} before / from
     `split` when given."""
     t0 = time.time()
@@ -370,9 +362,7 @@ def run(symbol: str, configs: dict[str, dict], risk_amount: float = 1000.0,
         if t:
             keep = in_range[t["day"]]
             t = {k: v[keep] for k, v in t.items()}
-        store[name] = t if t and len(t["day"]) else {}
-    if len(store) == 2:
-        store["combined"] = combined.merge({k: store[k] for k in ("breakout", "reversal") if store.get(k)})
+        store[name] = un.label_trades(t) if t and len(t["day"]) else {}
     results = {}
     for name, t in store.items():
         results[name] = {
@@ -382,6 +372,8 @@ def run(symbol: str, configs: dict[str, dict], risk_amount: float = 1000.0,
             "equity": _equity(t),
             "trades": _trades_out(t, name, ses),
         }
+        if t and "setup" in t:          # breakout vs reversal trades inside the strategy
+            results[name]["by_setup"] = {leg: mt.summary(t, t["setup"] == leg, risk_amount) for leg in un.LEGS}
         if capital:
             from .sector import money
             m = {"full": money(t or None, None, capital)}

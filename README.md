@@ -124,18 +124,19 @@ Sweeps write `backtest_sweeps` and `backtest_sweep_results`. Each combination is
 
 ## ORB Lab: ORB v2 per-stock optimisation (UI: ORB Lab tab)
 
-ORB v2 lives in `marketdata/backtest/orb2/`. **Every distance in its rules is a % of price** (stop and target % from entry; buffer, pullback, retest and chase limits % of the level; partial and trailing stop in %): no ATR, points or candle-based stops. It leaves the original ORB (`orb.py`) unchanged; that original is the baseline every report compares against. Each stock is optimised and reported **on its own**: no table or chart adds trades up across stocks. Results are in **price points per share and R** (multiples of the planned risk), with no brokerage.
+ORB v2 lives in `marketdata/backtest/orb2/`. It is **one strategy** (`unified.py`, setup key `orb`): breakout trades and failed-breakout reversal trades on **one opening range**, one position at a time, with one daily trade limit and one entry deadline. A reversal comes either straight after a breakout trade is stopped out with price back inside the range (stop-and-reverse), or, when no trade is open, from a close back inside the range after a breakout, with optional conditions. Either kind of trade can be switched off. **Every distance in its rules is a % of price** (stop and target % from entry; buffer, pullback, retest and chase limits % of the level; partial and trailing stop in %): no ATR, points or candle-based stops. It leaves the original ORB (`orb.py`) unchanged; that original is the baseline every report compares against. Each stock is optimised and reported **on its own**: no table or chart adds trades up across stocks. Results are in **price points per share and R** (multiples of the planned risk), with no brokerage.
 
 | File | Role |
 |---|---|
 | `features.py` | Causal features per minute: ATR14 / ADR20 from earlier days (warm-up and the report's typical day range only; no rule uses ATR), running high/low, cumulative volume, efficiency ratio, volatility ratio, swing highs/lows. |
 | `regime.py` | Regime at each minute, ranked against the same stock at the same minute over the last 60 sessions: high volatility (top 25 % range expansion), trending (top 33 % efficiency), otherwise sideways. |
-| `engine.py` | Position book shared by both setups: stop/target/partial/break-even/trailing/time exit (all %), square-off 15:15. Same conservative fills as v1 (stop wins ties, gaps fill at the open, trailing moves from the next bar). |
-| `breakout.py` | Breakout continuation: range length, trigger (close / wick / N closes), buffer, entry (immediate, pullback), volume and distance filters, stop and target in % from entry, management, max trades per day. |
-| `reversal.py` | Reversal after a failed breakout: minimum excursion, retests, failure back inside the range, rejection candle, stop and target in % from entry. |
-| `combined.py` | Both setups, one position at a time; breakout first on the same bar. |
+| `unified.py` | **The strategy**: one opening range; breakout trades (trigger, buffer, immediate / confirmation / pullback entry, volume, chase and direction filters) and reversal trades (stop-and-reverse; close back inside with minimum run, retests, rejection, follow-through), one at a time, shared trade limit and entry deadline. Trades carry `leg` (breakout / reversal) and `kind`. |
+| `engine.py` | Position book shared by all setups: stop/target/partial/break-even/trailing/time exit (all %), square-off 15:15. Same conservative fills as v1 (stop wins ties, gaps fill at the open, trailing moves from the next bar). |
+| `breakout.py` | (older studies) Breakout continuation alone: range length, trigger (close / wick / N closes), buffer, entry (immediate, pullback), volume and distance filters, stop and target in % from entry, management, max trades per day. |
+| `reversal.py` | (older studies) Reversal after a failed breakout alone: minimum excursion, retests, failure back inside the range, rejection candle, stop and target in % from entry. |
+| `combined.py` | (older studies) Merge of the two separate setups. |
 | `metrics.py` | Statistics (win rate, points, payoff, PF, expectancy R with a 90 % bootstrap range, drawdown, streaks, MFE/MAE, exits, half-Kelly) and the selection score. |
-| `optimize.py` | Staged optimisation per stock and setup: (1) entry rules, (2) stop × target × management, (3) filters. Score = t-statistic of daily R minus a drawdown penalty, averaged with neighbouring settings. Builds report sections A–F and the v1 baseline. |
+| `optimize.py` | Staged optimisation per stock: (1) opening range and breakout rules, (2) which trades (breakout / reversal / both) and reversal rules, (3) stop × target × management, (4) filters. Score = t-statistic of daily R minus a drawdown penalty, averaged with neighbouring settings. Builds report sections A–F and the v1 baseline. |
 | `study.py` | `StudyManager`: one study at a time, stocks in a process pool; results in `orb2_studies`, `orb2_reports`, `orb2_trades`; every tested combination in `data/orb2/study_<id>/<symbol>.json.gz`. |
 
 Periods:
@@ -148,9 +149,11 @@ Verdicts (section E): *robust* (verification and walk-forward both positive, and
 
 Position size does not change points, R or win rate. Reports show ₹ at a fixed ₹1,000 risk per trade and a half-Kelly upper bound (capped at 2 %) as a sizing guide.
 
-**Backtest my settings** (second tab in ORB Lab, `marketdata/backtest/orb2/manual.py`, `POST /api/orb2/manual`): run your own breakout / reversal values on one stock over all stored history or a date range, with no optimisation and no hold-out months. Same engine and statistics as the optimiser (an optimised configuration re-run here reproduces the study's trades exactly). **Use these settings** in an optimiser report copies that stock's chosen values into the form.
+Studies run before this change (separate breakout / reversal / combined) still open in the UI, but their settings cannot be loaded into the form; re-optimise the stock.
 
-**Sector lab** (third tab, `sector.py`, `costs.py`): you define sectors (named groups of stocks, table `sectors`). A sector study optimises every stock of the sector exactly like a normal study, then runs each stock's frozen breakout / reversal / combined configuration unchanged on every other stock of the sector, with nothing re-optimised. Differences from a normal study:
+**Backtest my settings** (second tab in ORB Lab, `marketdata/backtest/orb2/manual.py`, `POST /api/orb2/manual` with `{symbol, orb: {...}}`): run your own strategy values on one stock over all stored history or a date range, with no optimisation and no hold-out months. Same engine and statistics as the optimiser (an optimised configuration re-run here reproduces the study's trades exactly). **Use these settings** in an optimiser report copies that stock's chosen values into the form.
+
+**Sector lab** (third tab, `sector.py`, `costs.py`): you define sectors (named groups of stocks, table `sectors`). A sector study optimises every stock of the sector exactly like a normal study, then runs each stock's frozen strategy configuration unchanged on every other stock of the sector, with nothing re-optimised. Differences from a normal study:
 
 - **One common window.** The dates every stock has 1-minute data for, with one shared start for the unseen months, so all stocks are measured over the same days.
 - **Costs on every trade.** Brokerage (lower of ₹ cap and % per order), statutory STT/CTT, exchange, SEBI and stamp charges, GST, and slippage are charged in the optimisation as well as in the validation.

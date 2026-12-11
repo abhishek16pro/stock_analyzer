@@ -4,7 +4,7 @@ A sector study is an ordinary ORB Lab study (study.py) over the sector's stocks,
   * one common date window for every stock (the dates all of them have 1-minute data for) and one common
     verification start, so every stock is measured over exactly the same days;
   * trading costs (costs.py) charged on every trade, in the optimisation as well as in the validation;
-  * cross-stock validation: each stock's frozen configuration (breakout, reversal, combined) is run unchanged on
+  * cross-stock validation: each stock's frozen configuration (the ORB strategy) is run unchanged on
     every other stock of the sector. Nothing is re-optimised per stock.
 
 Periods, per (configuration, stock):
@@ -25,10 +25,10 @@ from datetime import date
 import numpy as np
 
 from .. import data
-from . import combined, features
+from . import features
 from . import optimize as op
 
-SETUPS = ("breakout", "reversal", "combined")
+SETUPS = ("orb",)                # strategies validated (optimize.STRATEGIES)
 PERIODS = ("full", "optimisation", "verification")
 MIN_TRADES = 10                 # a validation stock with fewer trades counts as "not profitable" (no evidence)
 MIN_SESSIONS = 120              # common window must hold at least this many sessions
@@ -104,26 +104,23 @@ def validate(primary: str, configs: dict, symbols: list[str], s: dict) -> dict:
     s_ord, e_ord = (data.date_to_ordinal(date.fromisoformat(win[k])) for k in ("start", "end"))
     v_ord = data.date_to_ordinal(date.fromisoformat(win["verify_start"]))
     capital, cost, rk = s["costs"]["capital"], s.get("cost_pct", 0.0), s["regime"]
-    out: dict = {k: {} for k in SETUPS}
+    out: dict = {k: {} for k in configs}
     for sym in symbols:
         try:
             b = data.load(sym)              # full history: the days before the window warm up ATR / regimes
             f = features.compute(b)
         except Exception as exc:  # one bad stock must not lose the whole experiment
-            for k in SETUPS:
+            for k in configs:
                 out[k][sym] = {"error": f"{type(exc).__name__}: {exc}"}
             continue
         trades = {}
-        for k in ("breakout", "reversal"):
-            if configs.get(k):
-                t = op.run_trades(k, b, f, configs[k], rk, cost)
-                if t:
-                    keep = (t["date"] >= s_ord) & (t["date"] <= e_ord)     # the common window only
-                    t = {kk: v[keep] for kk, v in t.items()}
-                trades[k] = t
-        if trades:
-            trades["combined"] = combined.merge({k: v for k, v in trades.items() if v})
-        for k in SETUPS:
+        for k, cfg in configs.items():
+            t = op.run_trades(k, b, f, cfg, rk, cost)
+            if t:
+                keep = (t["date"] >= s_ord) & (t["date"] <= e_ord)     # the common window only
+                t = {kk: v[keep] for kk, v in t.items()}
+            trades[k] = t
+        for k in configs:
             if k not in trades:
                 continue
             t = trades[k]
@@ -185,7 +182,7 @@ def rank(experiments: dict[str, dict], symbols: list[str]) -> list[dict]:
     tier = {name: i for i, (name, *_r) in enumerate(RATINGS)}
     rows = []
     for primary, exp in experiments.items():
-        for setup in SETUPS:
+        for setup in (exp.get("validation") or {}):
             sm = experiment_summary(primary, setup, (exp.get("validation") or {}).get(setup) or {}, symbols)
             if sm:
                 rows.append(sm)

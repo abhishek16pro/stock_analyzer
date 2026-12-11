@@ -88,18 +88,18 @@ def manual_schema():
 @bp.post("/manual")
 def manual_run():
     """Run the user's own settings on one stock over all its stored 1-minute data (or a date range).
-    Body: {symbol, breakout?: {...}, reversal?: {...}, start?: "YYYY-MM-DD", end?: "YYYY-MM-DD", risk_amount?}."""
+    Body: {symbol, orb: {...settings}, start?: "YYYY-MM-DD", end?: "YYYY-MM-DD", risk_amount?}."""
     b = request.get_json(silent=True) or {}
     symbol = b.get("symbol")
     if not isinstance(symbol, str) or not symbol:
         abort(400, description="pick a stock")
     configs = {}
     try:
-        for setup in ("breakout", "reversal"):
+        for setup in manual.FIELDS:
             if isinstance(b.get(setup), dict):
                 configs[setup] = manual.clean(setup, b[setup], session_for(symbol))
         if not configs:
-            raise ValueError("choose breakout, reversal or both")
+            raise ValueError("no settings given")
         start = date.fromisoformat(b["start"]) if b.get("start") else None
         end = date.fromisoformat(b["end"]) if b.get("end") else None
         if start and end and start > end:
@@ -202,7 +202,7 @@ def get_report(sid: int, symbol: str):
 @bp.get("/studies/<int:sid>/trades")
 def get_trades(sid: int):
     symbol = request.args.get("symbol") or abort(400, description="symbol is required")
-    setup = request.args.get("setup", "breakout")
+    setup = request.args.get("setup", "orb")
     period = request.args.get("period")
     limit = max(1, min(1000, int(request.args.get("limit", 200))))
     offset = max(0, int(request.args.get("offset", 0)))
@@ -402,8 +402,8 @@ def get_sector_study(sid: int):
         results = conn.execute("SELECT primary_symbol, configs, validation FROM orb2_sector_results"
                                " WHERE study_id = %s", (sid,)).fetchall()
         reps = conn.execute(
-            "SELECT r.symbol, r.status, r.report->'setups'->'breakout'->'parameters',"
-            " r.report->'setups'->'reversal'->'parameters', r.summary, r.report->>'error'"
+            "SELECT r.symbol, r.status, (SELECT jsonb_object_agg(k, v->'parameters')"
+            " FROM jsonb_each(r.report->'setups') AS e(k, v)), r.summary, r.report->>'error'"
             " FROM orb2_reports r WHERE r.study_id = %s", (sid,)).fetchall()
         names = dict(conn.execute("SELECT symbol, ticker FROM instruments WHERE symbol = ANY(%s)", (row[6],)).fetchall())
     keys = ("id", "sector", "sector_id", "created_at", "finished_at", "status", "symbols", "progress", "error",
@@ -412,8 +412,8 @@ def get_sector_study(sid: int):
     out["settings"] = {k: v for k, v in (out["settings"] or {}).items() if k in ("verify_months", "wf_folds", "min_trades")}
     out["tickers"] = {s: names.get(s) or s.split(":")[-1] for s in out["symbols"]}
     out["results"] = {p: {"configs": c, "validation": v} for p, c, v in results}
-    out["primaries"] = {s: {"status": st, "parameters": {"breakout": pb, "reversal": pr}, "summary": sm, "error": err}
-                        for s, st, pb, pr, sm, err in reps}
+    out["primaries"] = {s: {"status": st, "parameters": pm or {}, "summary": sm, "error": err}
+                        for s, st, pm, sm, err in reps}
     if out["ranking"] is None and out["results"]:      # still running / cancelled: rank what is there
         out["ranking"] = op_clean(sec.rank({p: {"validation": r["validation"]} for p, r in out["results"].items()},
                                            out["symbols"]))

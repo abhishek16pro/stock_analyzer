@@ -326,7 +326,7 @@ function StudyView({ id, onOpenReport }: { id: number; onOpenReport: (studyId: n
   const [period, setPeriod] = useState<SectorPeriod>("full");
   const [pick, setPick] = useState<Pick | null>(null);
   const [detail, setDetail] = useState<{ primary: string; symbol: string; res: Orb2ManualResult | null; err?: string } | null>(null);
-  const [view, setView] = useState<Orb2Setup>("breakout");
+  const [view, setView] = useState<Orb2Setup>("orb");
 
   useEffect(() => { if (s) setFast(s.status === "running" || s.status === "queued"); }, [s?.status]); // eslint-disable-line react-hooks/exhaustive-deps
   const ranking = useMemo(() => s?.ranking || [], [s]);
@@ -367,7 +367,7 @@ function StudyView({ id, onOpenReport }: { id: number; onOpenReport: (studyId: n
           <div className="kpi"><div className="l">Common window</div><div className="v" style={{ fontSize: 15 }}>{s.dates.start} → {s.dates.end}</div><div className="s">same dates for every stock</div></div>
           <div className="kpi"><div className="l">Unseen months from</div><div className="v" style={{ fontSize: 15 }}>{s.dates.verify_start}</div><div className="s">{s.settings.verify_months ?? "–"} months never used for tuning</div></div>
           <div className="kpi"><div className="l">Costs per round trip</div><div className="v">{bd ? `${num(bd.round_trip_pct)}%` : "–"}</div><div className="s">{bd ? `≈ ₹${num(bd.round_trip_rs)} on ₹${int(bd.capital)}` : ""}</div></div>
-          <div className="kpi"><div className="l">Configurations</div><div className="v">{ranking.length}</div><div className="s">{done} of {s.symbols.length} stocks optimised × 3 setups</div></div>
+          <div className="kpi"><div className="l">Configurations</div><div className="v">{ranking.length}</div><div className="s">{done} of {s.symbols.length} stocks optimised, one configuration each</div></div>
         </div>
         {s.error && <div className="note">{s.error}</div>}
         {s.ranking_partial && <div className="note">Ranking of the stocks finished so far; it is final when the study completes.</div>}
@@ -378,7 +378,7 @@ function StudyView({ id, onOpenReport }: { id: number; onOpenReport: (studyId: n
       </div>
 
       <RankingTable s={s} ranking={ranking} period={period} pick={pick} t={t} onPick={setPick} />
-      <Matrix s={s} period={period} setup={pick?.setup || "breakout"} t={t}
+      <Matrix s={s} period={period} setup={pick?.setup || ranking[0]?.setup || "orb"} t={t}
         onSetup={(k) => setPick((p) => ({ primary: p?.primary || s.symbols[0], setup: k }))}
         onCell={(primary, symbol, setup) => { setPick({ primary, setup }); openDetail(primary, symbol, setup); }} />
       {pick && <Experiment s={s} pick={pick} row={sel} period={period} t={t} onDetail={(sym) => openDetail(pick.primary, sym, pick.setup)} onOpenReport={onOpenReport} />}
@@ -405,6 +405,7 @@ function RankingTable({ s, ranking, period, pick, t, onPick }: {
 }) {
   const [all, setAll] = useState(false);
   const rows = all ? ranking : ranking.slice(0, 15);
+  const multi = new Set(ranking.map((r) => r.setup)).size > 1;   // older studies: breakout / reversal / combined
   return (
     <div className="card">
       <h2>Most robust settings <span className="right muted">ranked by consistency across the other stocks, not by profit</span></h2>
@@ -412,7 +413,7 @@ function RankingTable({ s, ranking, period, pick, t, onPick }: {
         <table>
           <thead>
             <tr>
-              <th>#</th><th>Tuned on</th><th>Setup</th><th>Rating</th>
+              <th>#</th><th>Tuned on</th>{multi && <th>Setup</th>}<th>Rating</th>
               <th className="num" title={`Other stocks with at least ${s.rules.min_trades} trades and a positive return`}>Profitable on</th>
               <th className="num">Median return</th><th className="num">Avg return</th><th className="num" title="Standard deviation of the return across the other stocks">Spread</th>
               <th className="num">Avg win %</th><th className="num">Avg PF</th><th className="num">Worst DD</th>
@@ -427,7 +428,7 @@ function RankingTable({ s, ranking, period, pick, t, onPick }: {
               const on = pick?.primary === r.primary && pick.setup === r.setup;
               return (
                 <tr key={`${r.primary}-${r.setup}`} className={`pick ${on ? "sel" : ""}`} onClick={() => onPick({ primary: r.primary, setup: r.setup })}>
-                  <td>{r.rank}</td><td className="ticker">{t(r.primary)}</td><td>{SETUP_LABEL[r.setup]}</td>
+                  <td>{r.rank}</td><td className="ticker">{t(r.primary)}</td>{multi && <td>{SETUP_LABEL[r.setup]}</td>}
                   <td><span className={`pill ${RATING_TONE[r.rating]}`}>{r.rating}</span></td>
                   <td className="num">{p.profitable}/{r.validation_stocks}{p.too_few_trades ? <span className="muted"> · {p.too_few_trades} thin</span> : null}</td>
                   <td className={`num ${toneOf(p.median_roi_pct)}`}>{pctTxt(p.median_roi_pct)}</td>
@@ -441,7 +442,7 @@ function RankingTable({ s, ranking, period, pick, t, onPick }: {
                 </tr>
               );
             })}
-            {!ranking.length && <tr><td colSpan={14} className="muted">{s.status === "running" ? "The first stock's settings appear here when its optimisation finishes…" : "No results."}</td></tr>}
+            {!ranking.length && <tr><td colSpan={multi ? 14 : 13} className="muted">{s.status === "running" ? "The first stock's settings appear here when its optimisation finishes…" : "No results."}</td></tr>}
           </tbody>
         </table>
       </div>
@@ -461,6 +462,7 @@ function Matrix({ s, period, setup, t, onSetup, onCell }: {
   onSetup: (k: Orb2Setup) => void; onCell: (primary: string, symbol: string, setup: Orb2Setup) => void;
 }) {
   const primaries = s.symbols.filter((p) => s.results[p]);
+  const avail = SETUPS.filter((k) => primaries.some((p) => s.results[p]?.validation?.[k]));
   const cell = (p: string, sym: string): SectorMoney | undefined => s.results[p]?.validation?.[setup]?.[sym]?.[period];
   const maxAbs = Math.max(0.5, ...primaries.flatMap((p) => s.symbols.map((x) => Math.abs(cell(p, x)?.roi_pct ?? 0))));
   const bg = (v: number | null | undefined, thin: boolean) => {
@@ -473,7 +475,7 @@ function Matrix({ s, period, setup, t, onSetup, onCell }: {
       <h2>
         Every stock&apos;s settings on every stock · return %
         <span className="right">
-          <div className="seg">{SETUPS.map((k) => <button key={k} className={setup === k ? "on" : ""} onClick={() => onSetup(k)}>{SETUP_LABEL[k]}</button>)}</div>
+          {avail.length > 1 && <div className="seg">{avail.map((k) => <button key={k} className={setup === k ? "on" : ""} onClick={() => onSetup(k)}>{SETUP_LABEL[k]}</button>)}</div>}
         </span>
       </h2>
       {!primaries.length ? <div className="sub">No stock finished yet.</div> : (
@@ -529,14 +531,14 @@ function Experiment({ s, pick, row, period, t, onDetail, onOpenReport }: {
 }) {
   const res = s.results[pick.primary];
   const params = s.primaries[pick.primary]?.parameters;
-  const parts: ["breakout" | "reversal", [string, string][] | null | undefined][] =
+  const parts: [string, [string, string][] | null | undefined][] =
     pick.setup === "combined" ? [["breakout", params?.breakout], ["reversal", params?.reversal]] : [[pick.setup, params?.[pick.setup]]];
   const ps = row?.[period];
   const order = [pick.primary, ...s.symbols.filter((x) => x !== pick.primary)];
   return (
     <div className="card">
       <h2>
-        {t(pick.primary)} · {SETUP_LABEL[pick.setup]} settings across {s.sector}
+        {t(pick.primary)}{pick.setup === "orb" ? "'s" : ` · ${SETUP_LABEL[pick.setup]}`} settings across {s.sector}
         <span className="right row">
           {row && <span className={`pill ${RATING_TONE[row.rating]}`}>{row.rating} · #{row.rank}</span>}
           <button className="link" onClick={() => onOpenReport(s.id, pick.primary)}>Full optimisation report of {t(pick.primary)}</button>
@@ -556,12 +558,12 @@ function Experiment({ s, pick, row, period, t, onDetail, onOpenReport }: {
 
       {parts.map(([k, rules]) => (
         <div key={k} style={{ marginBottom: 10 }}>
-          <div className="sub" style={{ marginTop: 0 }}><b>{SETUP_LABEL[k]} rules</b> (frozen, identical on every stock)</div>
+          <div className="sub" style={{ marginTop: 0 }}><b>{SETUP_LABEL[k as Orb2Setup] ?? k} rules</b> (frozen, identical on every stock)</div>
           {rules && rules.length ? (
             <div className="table-wrap">
               <table><tbody>{rules.map(([a, b]) => <tr key={a}><td style={{ width: 240 }}>{a}</td><td>{b}</td></tr>)}</tbody></table>
             </div>
-          ) : <div className="sub">{res?.configs?.[k] ? "Rules not available." : `No ${k} settings were found for ${t(pick.primary)} (no configuration met the minimum trades).`}</div>}
+          ) : <div className="sub">{res?.configs?.[k] ? "Rules not available." : `No settings were found for ${t(pick.primary)} (no configuration met the minimum trades).`}</div>}
         </div>
       ))}
 

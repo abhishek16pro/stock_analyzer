@@ -6,10 +6,13 @@ Periods (per stock, counted back from its latest session, so they grow with more
                 fold i trains on all optimisation days before test window i (3 windows covering the
                 second half of the optimisation period).
 
-Search, per setup (breakout / reversal), in three stages to limit the number of combinations:
-  1. entry rules with default exits        -> top K entry variants
-  2. stop % x target % x trade management  -> top K
-  3. filters (chase distance, entry deadline, trades per day, direction / volume)  -> best
+Strategy: ORB breakout + reversal as ONE strategy on one opening range (unified.py, setup key "orb"); the older
+single-setup modules (breakout.py, reversal.py) remain for the manual-backtest tests and old studies only.
+Search in four stages to limit the number of combinations:
+  1. opening range + breakout rules (both kinds of trade on, default reversal rules)  -> top K
+  2. which trades (breakout / reversal / both) x reversal rules                       -> top K
+  3. stop % x target % x trade management                                             -> top K
+  4. filters (chase distance, entry deadline, trades per day, breakout direction)      -> best
 All distances are % of price (no ATR), so the same grid fits every stock and commodity.
 Each stage ranks by a robustness score (metrics.score: t-statistic of daily R, minus a drawdown
 penalty, ineligible below a minimum trade count) blended 50/50 with the mean score of its neighbours in
@@ -28,18 +31,21 @@ import numpy as np
 from ...sessions import MCX, NSE, Session
 from .. import data
 from . import breakout as bo
-from . import combined, features
+from . import features
 from . import metrics as mt
 from . import regime as rg
 from . import reversal as rv
+from . import unified as un
 from .engine import AGG
+
+STRATEGIES = ("orb",)                    # what optimise_stock optimises (one strategy: breakout + reversal)
 
 SETTINGS = {
     "verify_months": 3,
     "wf_folds": 3,
     "top_k": 3,
     "batch": 400,
-    "min_trades": {"breakout": 30, "reversal": 15},
+    "min_trades": {"orb": 30, "breakout": 30, "reversal": 15},
     "risk_amount": 1000.0,                 # Rs risked per trade, for the rupee view only
     "regime": dict(rg.DEFAULTS),
     "regime_filter_min_trades": 8,
@@ -55,13 +61,19 @@ SETTINGS = {
 SESSION_AXES = {
     "NSE": {"or_start": [0],
             "last_entry": {"breakout": [NSE.index("11:15"), NSE.index("12:15"), NSE.index("14:30")],
-                           "reversal": [NSE.index("12:15"), NSE.index("13:30"), NSE.index("14:30")]}},
+                           "reversal": [NSE.index("12:15"), NSE.index("13:30"), NSE.index("14:30")],
+                           "orb": [NSE.index(x) for x in ("11:15", "12:15", "13:30", "14:30")]}},
     "MCX": {"or_start": [MCX.index("09:00"), MCX.index("18:30")],
             "last_entry": {k: [MCX.index(t) for t in ("12:00", "15:00", "18:00", "21:00", "23:00")]
-                           for k in ("breakout", "reversal")}},
+                           for k in ("breakout", "reversal", "orb")}},
 }
 # Default entry deadline when the user's own settings start from the defaults (manual backtest).
-DEFAULT_LAST_ENTRY = {"NSE": {"breakout": "12:15", "reversal": "13:30"}, "MCX": {"breakout": "21:00", "reversal": "21:00"}}
+DEFAULT_LAST_ENTRY = {"NSE": {"breakout": "12:15", "reversal": "13:30", "orb": "13:30"},
+                      "MCX": {"breakout": "21:00", "reversal": "21:00", "orb": "21:00"}}
+STAGE_NAMES = {"orb": ["opening range & breakout rules", "breakout / reversal trades & reversal rules",
+                       "stops, targets, management", "filters, timing"],
+               "breakout": ["entry rules", "stops, targets, management", "filters, timing"],
+               "reversal": ["entry rules", "stops, targets, management", "filters, timing"]}
 
 
 # Stop and target, % from the entry price (target 0 = none: held to stop / trail / time / square-off).
@@ -79,6 +91,20 @@ def grids(setup: str, session: Session = NSE) -> list[dict]:
             {**off, "trail_pct": 0.5, "trail_after_pct": 0.5},
             {**off, "trail_pct": 1.0, "trail_after_pct": 1.0},
             {**off, "max_hold": 60}]
+    if setup == "orb":
+        entry_opts = [{"trig": 0, "confirm": 0, "entry": 0}, {"trig": 0, "confirm": 1, "entry": 0},
+                      {"trig": 1, "confirm": 0, "entry": 0}, {"trig": 0, "confirm": 0, "entry": 1},
+                      {"trig": 1, "confirm": 0, "entry": 1}]
+        rev_rules = [{"rev": 0}] + [{"rev": 1, "min_move_pct": mm, "min_retests": rt, "reject": rj, "rev_confirm": cf}
+                                    for mm in (0.0, 0.2) for rt in (0, 1) for rj in (0, 1) for cf in (0, 1)]
+        return [
+            {"or_start": ax["or_start"], "or_min": [5, 10, 15, 20, 30, 45, 60], "entry_rule": entry_opts,
+             "buf_pct": [0.0, 0.05], "vol_mult": [0.0, 1.5]},
+            {"brk": [1, 0], "rev_rule": rev_rules},
+            {"sl_pct": SL_PCT, "tgt_pct": TGT_PCT, "mgmt": mgmt},
+            {"max_dist_pct": [0.0, 0.2, 0.4], "last_entry": ax["last_entry"]["orb"],
+             "max_trades": [1, 2, 3], "direction": [0, 1, -1]},
+        ]
     if setup == "breakout":
         entry_opts = [{"trig": 0, "confirm": 0, "entry": 0}, {"trig": 0, "confirm": 1, "entry": 0},
                       {"trig": 1, "confirm": 0, "entry": 0}, {"trig": 0, "confirm": 0, "entry": 1},
@@ -138,7 +164,7 @@ def stable_score(raw: np.ndarray, nbs: list[list[int]]) -> np.ndarray:
 
 # ------------------------------------------------------------------ simulation helpers
 
-SETUPS = {"breakout": bo, "reversal": rv}
+SETUPS = {"orb": un, "breakout": bo, "reversal": rv}
 
 
 def run_aggs(setup: str, b, f, combos: list[dict], batch: int, cost_pct: float = 0.0) -> np.ndarray:
@@ -154,6 +180,7 @@ def run_trades(setup: str, b, f, combo: dict, regime_kw: dict, cost_pct: float =
     book = SETUPS[setup].simulate(b, f, [combo], record=True, regime_kw=regime_kw, cost_pct=cost_pct)
     t = book.trade_table()
     if t:
+        un.label_trades(t)
         t["date"] = b.days[t["day"]]
         if b.contract is not None:                      # continuous commodity: futures contract traded
             t["contract"] = b.contract[t["day"]]
@@ -228,7 +255,7 @@ def optimise_setup(setup: str, b, f, opt, fold_masks, s: dict, log) -> dict:
                                 "exp_r": np.round(st["exp_r"], 4).tolist(), "net_pts": np.round(st["pts"], 2).tolist(),
                                 "score": [round(float(x), 4) if np.isfinite(x) else None for x in sc]})
                 stage_tables.append({
-                    "stage": si + 1, "combinations": len(combos),
+                    "stage": si + 1, "combinations": len(combos), "name": STAGE_NAMES[setup][si],
                     "top": [{"config": _public(combos[i]), "score": round(float(sc[i]), 3),
                              "trades": int(st["n"][i]), "pf": round(float(st["pf"][i]), 2),
                              "exp_r": round(float(st["exp_r"][i]), 3), "net_pts": round(float(st["pts"][i]), 2)}
@@ -261,6 +288,8 @@ def describe(setup: str, c: dict | None, session: Session = NSE, price: float | 
     """The configuration as plain rules. `price` (a typical price) adds rupee examples for the % distances."""
     if not c:
         return []
+    if setup == "orb":
+        return _describe_orb(c, session, price)
     t = lambda i: session.time(int(i))  # noqa: E731
     sq = session.time(session.square_off)
     ors = int(c.get("or_start", 0))
@@ -307,6 +336,66 @@ def describe(setup: str, c: dict | None, session: Session = NSE, price: float | 
     return rows
 
 
+def _management_text(c: dict) -> str:
+    mg = []
+    if c.get("part_pct"):
+        mg.append(f"book {int(c['part_frac'] * 100)}% of the position at +{_pct(c['part_pct'])}"
+                  + (", then stop to break-even" if c.get("be") else ""))
+    if c.get("trail_pct"):
+        mg.append(f"trailing stop {_pct(c['trail_pct'])} behind the best price, once +{_pct(c['trail_after_pct'])} in profit")
+    if c.get("max_hold"):
+        mg.append(f"exit after {int(c['max_hold'])} min")
+    return "; ".join(mg) or "none"
+
+
+def _describe_orb(c: dict, session: Session, price: float | None) -> list[list[str]]:
+    t = lambda i: session.time(int(i))  # noqa: E731
+    sq = session.time(session.square_off)
+    ors = int(c.get("or_start", 0))
+    ex = (lambda v: f" (~{float(v) * price / 100:,.2f} pts at {price:,.0f})") if price else (lambda v: "")
+    trig = "candle close beyond the range" if c["trig"] == 0 else "price trades beyond the range (wick)"
+    buf = f" + {_pct(c['buf_pct'])} buffer" if c.get("buf_pct") else ""
+    rows = [["Opening range duration", f"{int(c['or_min'])} min ({t(ors)}-{t(ors + c['or_min'])}), one range for both kinds of trade"],
+            ["Breakout", trig + buf]]
+    if c.get("brk"):
+        entry = ("immediately on the breakout" + (f", after {int(c['confirm'])} more close(s) beyond" if c.get("confirm") else "")
+                 if c["entry"] == 0 else
+                 f"after a pullback to within {_pct(c['pb_tol_pct'])} of the level (max {int(c['pb_window'])} min), "
+                 f"on the close back beyond it; cancelled by a close {_pct(c['pb_inval_pct'])} back inside")
+        if c.get("max_dist_pct"):
+            entry += f"; skip if more than {_pct(c['max_dist_pct'])} beyond the level"
+        dirn = {0: "long and short", 1: "long only", -1: "short only"}[int(c["direction"])]
+        vol = f"; breakout candle volume >= {c['vol_mult']} x opening-range average" if c.get("vol_mult") else ""
+        rows.append(["Breakout trades", f"in the breakout direction, {entry}; {dirn}{vol}"])
+    else:
+        rows.append(["Breakout trades", "off (breakouts are only watched, for the reversal)"])
+    if c.get("rev"):
+        cond = []
+        if c.get("min_move_pct"):
+            cond.append(f"price first ran {_pct(c['min_move_pct'])} beyond the level")
+        if c.get("min_retests"):
+            cond.append(f"{int(c['min_retests'])} retest(s) within {_pct(c['rt_tol_pct'])} of the level before it")
+        if c.get("reject"):
+            cond.append("a rejection candle" if c["reject"] == 1 else "a strong rejection candle (closes in its far third)")
+        hint = "a candle closes back inside the range" + (f" by {_pct(c['fail_buf_pct'])}" if c.get("fail_buf_pct") else "")
+        if cond:
+            hint += " (" + ", ".join(cond) + ")"
+        if c.get("rev_confirm"):
+            hint += ", then the next candle closes further in the reversal direction"
+        rows.append(["Reversal trades", "against a failed breakout: " + hint + " while no trade is open"
+                     + ("; and straight after a breakout trade is stopped out with price back inside the range"
+                        if c.get("brk") else "")])
+    else:
+        rows.append(["Reversal trades", "off"])
+    rows += [["Stop-loss", f"{_pct(c['sl_pct'])} from entry{ex(c['sl_pct'])}"],
+             ["Target", f"{_pct(c['tgt_pct'])} from entry{ex(c['tgt_pct'])}" if c.get("tgt_pct")
+              else f"none (held to stop / trail / time / {sq})"],
+             ["Trade management", _management_text(c)],
+             ["Entry window", f"until {t(c['last_entry'])}, max {int(c['max_trades'])} trade(s)/day (breakout and "
+                              f"reversal together), one at a time; square-off {sq}"]]
+    return rows
+
+
 # ------------------------------------------------------------------ one stock
 
 def optimise_stock(symbol: str, settings: dict | None = None, log=None) -> tuple[dict, dict]:
@@ -342,7 +431,7 @@ def optimise_stock(symbol: str, settings: dict | None = None, log=None) -> tuple
         "setups": {},
     }
     store: dict[str, dict] = {"_records": {}}
-    for setup in ("breakout", "reversal"):
+    for setup in STRATEGIES:
         res = optimise_setup(setup, b, f, opt, fold_masks, s, log)
         store["_records"][setup] = {"walk_forward_picks": {k: (_public(v) if v else None) for k, v in res["final"].items()},
                                     "stages": res["records"]}
@@ -371,23 +460,14 @@ def optimise_stock(symbol: str, settings: dict | None = None, log=None) -> tuple
         wf_all = {k: np.concatenate([p[k] for p in wf_parts]) for k in wf_parts[0]} if wf_parts else {}
         entry["walk_forward"] = {"combined_test_windows": mt.summary(wf_all), "folds": wf_folds}
         entry["regime_filter"] = _regime_filter(tr, opt, ver, s) if tr else {}
+        if tr and "setup" in tr:              # breakout vs reversal trades inside the one strategy
+            mo, mv = opt[tr["day"]], ver[tr["day"]]
+            entry["by_setup"] = {name: {"optimisation": mt.summary(tr, mo & (tr["setup"] == name)),
+                                        "verification": mt.summary(tr, mv & (tr["setup"] == name))}
+                                 for name in un.LEGS}
         entry["status"] = "ok"
         report["setups"][setup] = entry
 
-    # combined
-    if store.get("breakout") or store.get("reversal"):
-        comb = combined.merge({k: store[k] for k in ("breakout", "reversal") if store.get(k)})
-        store["combined"] = comb
-        if comb:
-            mo, mv = opt[comb["day"]], ver[comb["day"]]
-            report["setups"]["combined"] = {
-                "status": "ok", "parts": [k for k in ("breakout", "reversal") if store.get(k)],
-                "rules": "one position at a time; breakout has priority on the same bar; signals while the other "
-                         "setup's position is open are skipped",
-                **_period_block(comb, opt, ver, s),
-                "by_setup": {name: {"optimisation": mt.summary(comb, mo & (comb["setup"] == name)),
-                                    "verification": mt.summary(comb, mv & (comb["setup"] == name))}
-                             for name in ("breakout", "reversal")}}
     report["baseline"] = _baseline(b, opt, ver, s)
     report["robustness"] = _robustness(report)
     report["recommendation"] = _recommend(report)
@@ -461,7 +541,7 @@ def _ok(m: dict, min_n: int) -> bool:
 
 def _robustness(rep: dict) -> dict:
     out = {}
-    for name in ("breakout", "reversal", "combined"):
+    for name in rep["setups"]:
         e = rep["setups"].get(name)
         if not e or e.get("status") != "ok":
             out[name] = {"verdict": "not available"}
@@ -515,22 +595,27 @@ def _per(m: dict, k: str):
 
 def _recommend(rep: dict) -> dict:
     rb = rep["robustness"]
-    good = [k for k in ("breakout", "reversal") if rb.get(k, {}).get("verdict", "").startswith(("robust", "promising"))]
-    suit = {0: "not suitable for ORB trading on current evidence", 1: f"{good[0]} trading" if good else "",
-            2: "both breakout and reversal trading"}[len(good)]
+    names = list(rep["setups"])
+    good = [k for k in names if rb.get(k, {}).get("verdict", "").startswith(("robust", "promising"))]
+    trades = []
+    for k in good:
+        cfg = rep["setups"][k].get("config") or {}
+        trades += [x for x, on in (("breakout", cfg.get("brk", 1)), ("reversal", cfg.get("rev", 1))) if on]
+    suit = (f"ORB trading ({' + '.join(dict.fromkeys(trades))})" if good
+            else "not suitable for ORB trading on current evidence")
     best_overall = None
-    cands = [k for k in ("breakout", "reversal", "combined") if rep["setups"].get(k, {}).get("status") == "ok"]
+    cands = [k for k in names if rep["setups"].get(k, {}).get("status") == "ok"]
     if cands:
         best_overall = max(cands, key=lambda k: (rep["setups"][k]["verification"].get("expectancy_r") or -9)
                            if rb[k]["verdict"] not in ("no edge", "not available") else -99)
     rec = {"suitability": suit, "robust_setups": good, "best_overall": best_overall}
-    for k in ("breakout", "reversal"):
+    for k in names:
         e = rep["setups"].get(k, {})
         if e.get("status") == "ok":
             regs = e["regimes"]["optimisation"]
             rec[f"best_regime_{k}"] = max(regs, key=lambda r: regs[r].get("expectancy_r", -9)
                                           if regs[r].get("trades", 0) >= 8 else -9)
-            rec[f"stop_{k}"] = next((v for p, v in e["parameters"] if p == "Stop-loss method"), None)
+            rec[f"stop_{k}"] = next((v for p, v in e["parameters"] if p == "Stop-loss"), None)
             rec[f"target_{k}"] = next((v for p, v in e["parameters"] if p == "Target"), None)
             rec[f"management_{k}"] = next((v for p, v in e["parameters"] if p == "Trade management"), None)
     return rec

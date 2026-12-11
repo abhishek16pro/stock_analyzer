@@ -6,7 +6,7 @@ optimised, verified and reported on its own; nothing is aggregated across stocks
 Stored per study:
   orb2_studies   settings, symbol list, code version (hash of the strategy source), progress
   orb2_reports   one full report per stock (+ a compact summary row)
-  orb2_trades    the trades of each stock's frozen configurations (breakout, reversal, combined)
+  orb2_trades    the trades of each stock's frozen configuration (the ORB strategy; older studies: breakout, reversal, combined)
   data/orb2/study_<id>/<symbol>.json.gz   every tested combination with its optimisation-period stats
                                           and each walk-forward fold's pick (reproducibility)
 
@@ -68,8 +68,7 @@ def _worker(symbol: str, settings: dict, study_id: int):
     vstart = report.get("data", {}).get("verify_start")
     validation = None
     if settings.get("sector") and report.get("status") == "done":
-        configs = {k: report["setups"][k]["config"] for k in ("breakout", "reversal")
-                   if report["setups"].get(k, {}).get("config")}
+        configs = {k: e["config"] for k, e in report["setups"].items() if e.get("config")}
         try:
             validation = {"configs": configs,
                           "validation": sec.validate(symbol, configs, settings["sector"]["symbols"], settings)
@@ -114,7 +113,7 @@ def summary_row(rep: dict) -> dict:
     if rep.get("status") != "done":
         return out
     rb, st = rep.get("robustness", {}), rep.get("setups", {})
-    for k in ("breakout", "reversal", "combined"):
+    for k in st:
         e = st.get(k, {})
         o, v = e.get("optimisation", {}), e.get("verification", {})
         out[k] = {"verdict": rb.get(k, {}).get("verdict"),

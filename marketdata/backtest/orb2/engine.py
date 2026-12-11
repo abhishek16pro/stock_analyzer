@@ -1,4 +1,4 @@
-"""Position engine shared by the breakout and reversal setups.
+"""Position engine shared by the ORB setups (breakout + reversal strategy, and the older single-setup modules).
 
 The simulators step through the session one minute at a time, for an array of shape
 (C combinations, D days) at once. This module holds the open positions and applies the exit rules.
@@ -50,6 +50,7 @@ class Book:
         self.best = np.full(sh, np.nan)
         self.worst = np.full(sh, np.nan)
         self.ent_t = np.full(sh, -1, np.int32)
+        self.last_reason = np.full(sh, -1, np.int8)      # why each slot's latest position closed (REASONS index)
         self.agg = np.zeros((len(AGG), C, D))
         self.record = record
         self.meta: dict[str, np.ndarray] = {}
@@ -169,6 +170,7 @@ class Book:
             self.trades.append(rec)
         self.pos[m] = 0
         self.ent_t[m] = -1
+        self.last_reason[m] = reason
 
     # ------------------------------------------------------------ output
 
