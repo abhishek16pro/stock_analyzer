@@ -1,0 +1,87 @@
+{
+  "id": "SW-0008",
+  "registered_at": "2026-12-12T15:19:07+05:30",
+  "spec_hash": "b68c6e3fef79a89c",
+  "code_version": "bed4a334ddf6",
+  "spec": {
+    "name": "Trend baseline: breakout + pullback, trend-score ranking (long, futures)",
+    "hypothesis": "F&O stocks breaking out of a 55-session high on volume in an uptrend, or pulling back to the 20-EMA inside a strong uptrend, ranked by trend quality + relative strength + nearness to the 52-week high + up/down volume, earn a positive net return held up to the session before expiry, in non-bearish market regimes. Pass: all registry.DEFAULT_CRITERIA (positive net per trade, >= 300 trades, clustered t >= 2, DSR >= 0.95, >= 60% profitable years, top-10 stocks <= 50% and best day <= 10% of profit, max drawdown <= 30%, Sharpe above the equal-weight universe and the momentum top-10).",
+    "strategy": {
+      "setups": [
+        "breakout",
+        "pullback"
+      ],
+      "sides": [
+        "long"
+      ],
+      "ranker": "trend_score",
+      "regime_long": [
+        2,
+        3,
+        4
+      ],
+      "regime_short": [
+        0,
+        1
+      ],
+      "breakout_lookback": 55,
+      "breakout_min_rel_vol": 1.5,
+      "max_ext_atr": 3.5,
+      "require_contraction": false,
+      "contraction_max_vol_ratio": 0.8,
+      "require_weekly_trend": false,
+      "pullback_min_trend_q": 0.25,
+      "min_price": 50.0,
+      "min_tv_cr": 5.0,
+      "min_liq_rank": 0.25,
+      "min_history": 260,
+      "seed": 7
+    },
+    "exits": {
+      "stop_atr": 2.0,
+      "trail_atr": 3.0,
+      "target_atr": null,
+      "trend_exit": null,
+      "min_sessions_to_expiry": 5
+    },
+    "portfolio": {
+      "capital": 1000000.0,
+      "risk_pct": 1.0,
+      "max_positions": 10,
+      "max_position_pct": 20.0,
+      "max_gross_leverage": 1.0,
+      "max_participation_pct": 2.0,
+      "corr_cap": null,
+      "dd_halt_pct": null
+    },
+    "costs": {
+      "vehicle": "futures",
+      "brokerage_rs": 20.0,
+      "brokerage_pct": 0.03,
+      "dp_charge_rs": 16.0,
+      "impact_pct": 0.02,
+      "stop_slip_pct": 0.05,
+      "carry_pct_year": 5.5,
+      "mult": 1.0,
+      "spread_model": "tiered"
+    },
+    "periods": {
+      "research_start": "2010-01-01",
+      "holdout_start": "2025-01-01"
+    },
+    "pass_criteria": {
+      "min_trades": 300,
+      "min_t_clustered": 2.0,
+      "min_dsr": 0.95,
+      "min_profitable_years_share": 0.6,
+      "max_top10_stocks_share": 50.0,
+      "max_best_day_share": 10.0,
+      "max_drawdown_pct": 30.0,
+      "beat_benchmarks": [
+        "universe_ew",
+        "momentum_top10"
+      ]
+    },
+    "model": null
+  }
+}
