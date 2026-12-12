@@ -18,7 +18,7 @@ from .. import subscriptions as subs
 from ..auth import token_info
 from ..config import IST, LOG_DIR, POSTGRES_DSN, REDIS_URL, REPORT_DIR
 from ..db import postgres as pg
-from . import envfile, orb2_api
+from . import envfile, orb2_api, swing_api
 from .engine import Engine
 
 log = logging.getLogger(__name__)
@@ -29,6 +29,7 @@ _SYMBOL_RE = re.compile(r"^[A-Z]+:[A-Za-z0-9&_\-.]+$")
 
 app = Flask(__name__)
 app.register_blueprint(orb2_api.bp)
+app.register_blueprint(swing_api.bp)
 engine: Engine | None = None
 _cache: dict[str, tuple[float, object]] = {}
 _cache_lock = threading.Lock()

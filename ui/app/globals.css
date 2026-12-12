@@ -128,8 +128,8 @@ pre.log { margin: 0; background: var(--bg); border: 1px solid var(--line); borde
 .toast.err { background: var(--fail); color: #fff; }
 
 /* ---------- charts (dataviz palette: series blue / negative red, validated on both surfaces) */
-:root { --series-1: #257de0; --neg: #ec4647; --grid: #e7e7e7; }
-@media (prefers-color-scheme: dark) { :root { --series-1: #338ced; --neg: #eb6263; --grid: #2a303b; } }
+:root { --series-1: #257de0; --series-2: #f47230; --series-3: #00b894; --series-4: #f2a600; --neg: #ec4647; --grid: #e7e7e7; }
+@media (prefers-color-scheme: dark) { :root { --series-1: #338ced; --series-2: #e76624; --series-3: #00a888; --series-4: #d28e05; --neg: #eb6263; --grid: #2a303b; } }
 .chart { position: relative; width: 100%; }
 .chart svg { display: block; overflow: visible; }
 .chart .grid { stroke: var(--grid); stroke-width: 1; }
@@ -234,3 +234,20 @@ table.mx td.cell:hover { outline: 2px solid var(--accent); outline-offset: -2px;
 table.mx td.diag { outline: 2px dashed var(--muted); outline-offset: -3px; }
 table.mx td.thin { color: var(--muted); font-style: italic; }
 table.mx .mx-sub { font-size: 10px; color: var(--muted); }
+
+/* ---------- Swing Lab */
+.chart .sl-line { fill: none; stroke-width: 2; stroke-linejoin: round; stroke-linecap: round; }
+.chart .sl-ref { fill: none; stroke: var(--muted); stroke-width: 1.5; stroke-dasharray: 4 4; }
+.chart .sl-dd { fill: var(--neg); opacity: .18; }
+.chart .sl-ddline { fill: none; stroke: var(--neg); stroke-width: 1.5; }
+.legend .sl-key { display: inline-block; width: 14px; height: 0; border-top: 2px solid; vertical-align: 3px; margin-right: 5px; }
+.legend .sl-key.ref { border-top-style: dashed; border-color: var(--muted); }
+.sl-tabs { margin-bottom: 14px; }
+.sl-kpis { display: grid; gap: 10px; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); }
+.sl-kpis .k { border: 1px solid var(--line); border-radius: 8px; padding: 8px 10px; }
+.sl-kpis .k .l { color: var(--muted); font-size: 12px; }
+.sl-kpis .k .v { font-size: 19px; font-weight: 650; font-variant-numeric: tabular-nums; }
+.sl-note { color: var(--muted); font-size: 12px; margin: 6px 0 0; padding-left: 18px; }
+.sl-note li { margin: 2px 0; }
+.sl-crit td:first-child { white-space: normal; }
+.sl-hyp { color: var(--muted); font-size: 13px; white-space: normal; max-width: 900px; }
