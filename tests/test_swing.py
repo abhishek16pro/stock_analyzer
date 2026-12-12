@@ -32,7 +32,7 @@ def synthetic(T: int = 700, N: int = 6, seed: int = 1) -> Panel:
     v = rng.integers(2_000_000, 6_000_000, size=(T, N)).astype(float)
     nifty = 10000 * np.exp(np.cumsum(rng.normal(0.0004, 0.01, size=T)))
     idx = {universe.BENCHMARK: (nifty, nifty, nifty, nifty)}
-    return Panel(days, [f"NSE:S{j}-EQ" for j in range(N)], o, h, l, c, v, {universe.BENCHMARK: nifty}, idx, {})
+    return Panel(days, [f"NSE:S{j}-EQ" for j in range(N)], o, h, l, c, v, {universe.BENCHMARK: nifty}, idx, {}, {})
 
 
 class ExpiryTest(unittest.TestCase):
@@ -262,3 +262,20 @@ class ModelTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class BreakTest(unittest.TestCase):
+    def test_history_restarts_after_a_data_break(self):
+        from marketdata.swing import panel as pn
+        c = np.array([[100.0], [101.0], [5100.0], [5150.0], [5200.0]])
+        o, h, l, v = c.copy(), c * 1.01, c * 0.99, np.ones_like(c)
+        br = pn.apply_breaks(weekdays(date(2020, 1, 1), 5), ["NSE:X-EQ"], o, h, l, c, v)
+        self.assertEqual(len(br["NSE:X-EQ"]), 1)
+        self.assertTrue(np.isnan(c[:2, 0]).all() and np.isfinite(c[2:, 0]).all())
+
+    def test_genuine_crash_and_gap_rules(self):
+        from marketdata.swing import panel as pn
+        crash = np.array([100.0, 44.0, 45.0])                 # -56% (YES BANK 2020) is kept
+        self.assertEqual(pn.find_breaks(crash), [])
+        gap = np.array([100.0] + [np.nan] * 25 + [100.0])     # 25 sessions without candles
+        self.assertEqual(len(pn.find_breaks(gap)), 1)

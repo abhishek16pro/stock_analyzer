@@ -4,11 +4,18 @@ A stock's cells before its first candle, and on days it did not trade (suspensio
 OHLC rules (low > min(open, close), high < max(open, close), price <= 0) are set to NaN here and counted in the
 quality report: they are excluded, never repaired.
 
+DATA BREAKS: a one-day close-to-close move of >= +100% or <= -75%, or a gap of >= 20 sessions without candles, is
+treated as a break in the price basis (unadjusted demerger, re-listing, data error: e.g. GVT&D +4956% in 2008 after
+1,400 missing sessions, ADANIENT -83% on its 2015 demerger). The stock's history then RESTARTS after its last break:
+earlier candles are set to NaN, so no feature, signal or trade spans a break. Every break is listed in `breaks` and
+in the quality report. Genuine large moves (COVID 2020, PSU-bank recap +30-46%, YES BANK -56%) stay.
+
 Cached in data/cache/swing_panel.npz, rebuilt whenever the daily candles change (row count / last ingest).
 """
 from __future__ import annotations
 
 import hashlib
+import json
 import logging
 from dataclasses import dataclass
 from datetime import date, timedelta
@@ -22,7 +29,8 @@ from . import universe
 log = logging.getLogger(__name__)
 
 CACHE = ROOT / "data" / "cache" / "swing_panel.npz"
-CACHE_VERSION = "1"
+CACHE_VERSION = "2"
+BREAK_UP, BREAK_DOWN, BREAK_GAP = 1.0, -0.75, 20
 EPOCH = date(1970, 1, 1)
 
 
@@ -38,6 +46,7 @@ class Panel:
     index: dict[str, np.ndarray]  # index symbol -> (T,) close
     index_ohlc: dict[str, tuple]  # index symbol -> (o, h, l, c)
     bad_bars: dict[str, int]      # stock -> candles dropped for OHLC violations
+    breaks: dict[str, list] = None  # stock -> [(day, move %, reason)]; history restarts after the last one
 
     @property
     def T(self) -> int:
@@ -84,7 +93,33 @@ def build(conn, stocks: list[str], indices: list[str]) -> Panel:
         elif sym in idx_ohlc:
             for arr, val in zip(idx_ohlc[sym], (op, hi, lo, cl)):
                 arr[t] = val
-    return Panel(days, stocks, o, h, l, c, v, {s: idx_ohlc[s][3] for s in indices}, idx_ohlc, bad)
+    breaks = apply_breaks(days, stocks, o, h, l, c, v)
+    return Panel(days, stocks, o, h, l, c, v, {s: idx_ohlc[s][3] for s in indices}, idx_ohlc, bad, breaks)
+
+
+def find_breaks(col: np.ndarray) -> list[tuple[int, float, str]]:
+    """(row index where the new basis starts, move, reason) for one stock's close column."""
+    ok = np.nonzero(np.isfinite(col))[0]
+    out = []
+    for a, b in zip(ok[:-1], ok[1:]):
+        r = col[b] / col[a] - 1
+        if b - a - 1 >= BREAK_GAP:
+            out.append((int(b), float(r), f"{b - a - 1} sessions without candles"))
+        elif r >= BREAK_UP or r <= BREAK_DOWN:
+            out.append((int(b), float(r), "one-day move"))
+    return out
+
+
+def apply_breaks(days, stocks, o, h, l, c, v) -> dict[str, list]:
+    out = {}
+    for j, sym in enumerate(stocks):
+        br = find_breaks(c[:, j])
+        if br:
+            start = br[-1][0]
+            for a in (o, h, l, c, v):
+                a[:start, j] = np.nan
+            out[sym] = [(str(days[t]), round(r * 100, 1), why) for t, r, why in br]
+    return out
 
 
 def load(use_cache: bool = True) -> Panel:
@@ -102,7 +137,8 @@ def load(use_cache: bool = True) -> Panel:
         CACHE, fp=np.array(fp), days=np.array([d.toordinal() for d in p.days]), symbols=np.array(p.symbols),
         o=p.o, h=p.h, l=p.l, c=p.c, v=p.v, idx_names=np.array(list(p.index_ohlc)),
         idx=np.stack([np.stack(p.index_ohlc[s]) for s in p.index_ohlc]),
-        bad_names=np.array(list(p.bad_bars) or [""]), bad_counts=np.array(list(p.bad_bars.values()) or [0]))
+        bad_names=np.array(list(p.bad_bars) or [""]), bad_counts=np.array(list(p.bad_bars.values()) or [0]),
+        breaks=np.array(json.dumps(p.breaks or {})))
     return p
 
 
@@ -112,4 +148,4 @@ def _from_npz(z) -> Panel:
     ohlc = {s: tuple(z["idx"][k]) for k, s in enumerate(names)}
     bad = {str(n): int(k) for n, k in zip(z["bad_names"], z["bad_counts"]) if str(n)}
     return Panel(days, [str(s) for s in z["symbols"]], z["o"], z["h"], z["l"], z["c"], z["v"],
-                 {s: ohlc[s][3] for s in names}, ohlc, bad)
+                 {s: ohlc[s][3] for s in names}, ohlc, bad, json.loads(str(z["breaks"])))

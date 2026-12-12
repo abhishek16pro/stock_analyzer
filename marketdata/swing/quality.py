@@ -57,6 +57,11 @@ def report(P: Panel) -> dict:
         if bad:
             notes.append(f"{bad} candles violate OHLC rules (excluded)")
             status = "warn"
+        if (P.breaks or {}).get(sym):
+            br = P.breaks[sym]
+            notes.append(f"history restarts {P.days[first]} after {len(br)} data break(s): "
+                         + ", ".join(f"{d} {pct:+.0f}% ({why})" for d, pct, why in br[-3:]))
+            status = "warn"
         if off_cal.get(sym):
             notes.append(f"{off_cal[sym]} candles on non-NIFTY days (ignored)")
         if last < T - 1:
@@ -89,6 +94,10 @@ def report(P: Panel) -> dict:
         "candles": total_rows, "bad_ohlc_share_pct": round(bad_share * 100, 4),
         "stocks_by_start_year": _by_year(starts),
         "fail": issues["fail"], "warn_count": len(issues["warn"]),
+        "breaks": {"rule": "one-day move >= +100% or <= -75%, or >= 20 sessions without candles: history restarts "
+                           "after the last break (no feature, signal or trade spans one)",
+                   "stocks": len(P.breaks or {}),
+                   "list": {k: v for k, v in sorted((P.breaks or {}).items())}},
         "survivorship": ("Universe = TODAY's F&O list applied to all past years: stocks that were dropped from F&O "
                          "or delisted are missing, and stocks that joined later are included before they were "
                          "F&O-eligible. This flatters long trend strategies, most in early years. Compare results "
