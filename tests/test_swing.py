@@ -108,9 +108,9 @@ def one_stock(o, h, l, c, start=date(2024, 1, 1)) -> Panel:
 
 class FakeF:
     """Just what simulate / outcome read."""
-    def __init__(self, T, atr=2.0):
-        self.f = {"atr14": np.full((T, 1), atr), "spread_est": np.full((T, 1), 0.001),
-                  "tv_avg20": np.full((T, 1), 1e10), "regime": None}
+    def __init__(self, T, atr=2.0, N=1):
+        self.f = {"atr14": np.full((T, N), atr), "spread_est": np.full((T, N), 0.001),
+                  "tv_avg20": np.full((T, N), 1e10), "regime": None}
         self.m = {"regime": np.full(T, 4.0)}
 
     def __getitem__(self, k):
@@ -301,3 +301,55 @@ class RotationTest(unittest.TestCase):
     def test_tiered_spread(self):
         sp = costs.tiered_spread(np.array([600e7, 150e7, 30e7, 1e7]), np.array([1000.0, 1000.0, 1000.0, 20.0]))
         self.assertTrue(np.allclose(sp * 100, [0.03, 0.05, 0.10, 0.25]))   # last: tick 0.05 on Rs 20 = 0.25%
+
+
+def flat_panel(T: int, N: int, start=date(2024, 1, 1)) -> Panel:
+    days = weekdays(start, T)
+    x = np.full((T, N), 100.0)
+    n = np.linspace(100, 110, T)
+    return Panel(days, [f"NSE:S{k}-EQ" for k in range(N)], x, x + 0.5, x - 0.5, x.copy(), np.full((T, N), 1e6),
+                 {universe.BENCHMARK: n}, {universe.BENCHMARK: (n, n, n, n)}, {})
+
+
+class CashAndRetainTest(unittest.TestCase):
+    def test_idle_cash_interest_compounds_daily(self):
+        T = 60
+        P, F = flat_panel(T, 1), FakeF(T)
+        none = {"long": np.zeros((T, 1), np.int8)}
+        res = simulate.run(P, F, none, {"long": np.ones((T, 1))}, {}, {"capital": 1e6, "cash_yield_pct_year": 6.5},
+                           costs.CostModel(), 1, T)
+        self.assertAlmostEqual(res.equity[-1], 1e6 * (1 + 0.065 / 250) ** (T - 1), places=4)
+        off = simulate.run(P, F, none, {"long": np.ones((T, 1))}, {}, {"capital": 1e6}, costs.CostModel(), 1, T)
+        self.assertEqual(off.equity[-1], 1e6)                       # default: off, frozen specs unchanged
+
+    def test_futures_margin_is_not_credited(self):
+        T = 15
+        P, F = flat_panel(T, 1), FakeF(T)
+        cands = {"long": np.zeros((T, 1), np.int8)}
+        cands["long"][0, 0] = 1
+        pf = {"capital": 1e6, "risk_pct": 100, "max_position_pct": 100, "cash_yield_pct_year": 10.0}
+        res = simulate.run(P, F, cands, {"long": np.ones((T, 1))}, {"trail_atr": None}, pf, costs.CostModel(), 1, T)
+        # day 1: nothing held at the previous close -> full credit; later days: ~100% notional, 20% of it is margin
+        first = 1e6 * 0.10 / 250
+        self.assertAlmostEqual(res.counts["interest_rs"] / (T - 1), first * (1 + 0.8 * (T - 2)) / (T - 1), delta=first * 0.05)
+
+    def test_retained_names_are_kept_and_dropped_names_sold(self):
+        T = 70                                                   # 1 Jan .. early Apr 2024
+        P, F = flat_panel(T, 2), FakeF(T, N=2)
+        cal = expiry.ExpiryCalendar(P.days)
+        jan, feb = P.days.index(date(2024, 1, 25)), P.days.index(date(2024, 2, 29))
+        codes = np.zeros((T, 2), np.int8)
+        codes[jan, :] = 3                                        # both names in January's top set
+        codes[feb, 0] = 3                                        # only S0 in February's and March's
+        codes[P.days.index(date(2024, 3, 28)), 0] = 3
+        ex = {"stop_atr": 3.0, "trail_atr": None, "rotation_retain": True}
+        res = simulate.run(P, F, {"long": codes}, {"long": np.ones((T, 2))}, ex, {"capital": 1e6},
+                           costs.CostModel("cash"), 1, T, cal)
+        by = {t["symbol"]: t for t in res.trades}
+        self.assertEqual(len(res.trades), 2)
+        self.assertEqual((by["NSE:S1-EQ"]["reason"], by["NSE:S1-EQ"]["exit_day"]), ("rotate_out", P.days[feb + 1]))
+        self.assertEqual((by["NSE:S0-EQ"]["reason"], by["NSE:S0-EQ"]["exit_day"]), ("period_end", P.days[T - 1]))
+        self.assertEqual((res.counts["retained"], res.counts["rotated_out"]), (2, 1))
+        with self.assertRaises(ValueError):
+            simulate.run(P, F, {"long": codes}, {"long": np.ones((T, 2))}, ex, {"capital": 1e6},
+                         costs.CostModel("futures"), 1, T, cal)

@@ -14,6 +14,15 @@ Sizing: qty = floor(equity x risk_pct / stop distance), the stop distance being 
 then capped by max_position_pct of equity, by max_participation_pct of the stock's average traded value, and by
 the gross exposure limit (max_gross_leverage x equity). Trades that cannot get >= 1 share are rejected and
 counted. Shares, not lots: lot feasibility at today's lot sizes is reported separately.
+
+Idle cash (portfolio.cash_yield_pct_year, default 0 = off): capital not tied up earns a liquid-fund rate, credited
+daily on the previous close's state. For futures the tied-up part is the exchange margin (futures_margin_pct of the
+notional), for delivery it is the whole notional. Equity-based metrics include it; per-trade returns do not.
+
+Rotation with retained names (exits.rotation_retain, delivery only): on every monthly expiry day s the target set
+is the top max_positions rotation candidates by score; at the next open, positions outside it are sold
+("rotate_out"), positions inside it are kept (no expiry exit: delivery shares do not expire, no costs), and only
+the new names are bought.
 """
 from __future__ import annotations
 
@@ -34,6 +43,7 @@ EXIT_DEFAULTS = {
     "target_atr": None,          # profit target in ATRs (None = no target)
     "trend_exit": None,          # None | "ema20" | "ema50": close beyond it -> exit at the next open
     "min_sessions_to_expiry": 5, # else the next month's contract is used
+    "rotation_retain": False,    # delivery rotation: keep names still in the top set instead of sell + rebuy
 }
 PORTFOLIO_DEFAULTS = {
     "capital": 1_000_000.0,
@@ -44,6 +54,8 @@ PORTFOLIO_DEFAULTS = {
     "max_participation_pct": 2.0,
     "corr_cap": None,            # e.g. 0.8: skip a candidate this correlated (60 sessions) with a held stock
     "dd_halt_pct": None,         # e.g. 20: no new entries while equity is this far below its peak
+    "cash_yield_pct_year": 0.0,  # interest on capital not tied up (0 = off, the frozen SW-0001..0008 behaviour)
+    "futures_margin_pct": 20.0,  # futures: share of the notional locked as margin (earns no interest)
 }
 
 
@@ -70,6 +82,13 @@ def run(P: Panel, F: Features, cands: dict, score: dict, exits: dict | None, por
     X = _merged(EXIT_DEFAULTS, exits)
     S = _merged(PORTFOLIO_DEFAULTS, portfolio)
     cal = cal or ExpiryCalendar(P.days)
+    retain = bool(X["rotation_retain"])
+    if retain and cost.vehicle != "cash":
+        raise ValueError("rotation_retain needs the cash (delivery) vehicle: futures must exit before expiry")
+    rot_days = set(int(i) for i in cal.exp_idx) if retain else set()
+    day_rate = float(S["cash_yield_pct_year"] or 0) / 100 / 250
+    lock_share = float(S["futures_margin_pct"]) / 100 if cost.vehicle == "futures" else 1.0
+    gross_prev = 0.0
     o, h, l, c = P.o, P.h, P.l, P.c
     atr, tv = F["atr14"], F["tv_avg20"]
     spread = spread_array(F, c, cost)
@@ -85,7 +104,8 @@ def run(P: Panel, F: Features, cands: dict, score: dict, exits: dict | None, por
     peak = S["capital"]
     equity_prev = S["capital"]
     counts = {"signals": 0, "rejected_capacity": 0, "rejected_exposure": 0, "rejected_size": 0, "rejected_no_open": 0,
-              "rejected_corr": 0, "rejected_dd_halt": 0, "rejected_expiry": 0}
+              "rejected_corr": 0, "rejected_dd_halt": 0, "rejected_expiry": 0, "rotated_out": 0, "retained": 0,
+              "interest_rs": 0.0}
 
     def close_pos(p: dict, t: int, px: float, reason: str, stop_fill: bool) -> None:
         nonlocal cash_pnl
@@ -113,13 +133,17 @@ def run(P: Panel, F: Features, cands: dict, score: dict, exits: dict | None, por
 
     for t in range(start, end):
         s = t - 1
+        if day_rate:
+            interest = max(equity_prev - lock_share * gross_prev, 0.0) * day_rate
+            cash_pnl += interest
+            counts["interest_rs"] += interest
         # ---- 1. open: gap-through stops and pending trend exits
         for p in list(open_pos):
             j = p["j"]
             if not np.isfinite(o[t, j]):
                 continue
             if p.get("exit_next_open"):
-                close_pos(p, t, o[t, j], "trend_exit", False)
+                close_pos(p, t, o[t, j], p["exit_next_open"], False)
                 open_pos.remove(p)
             elif (p["side"] == 1 and o[t, j] <= p["stop"]) or (p["side"] == -1 and o[t, j] >= p["stop"]):
                 close_pos(p, t, o[t, j], "stop_gap", True)
@@ -129,7 +153,6 @@ def run(P: Panel, F: Features, cands: dict, score: dict, exits: dict | None, por
         if s >= 0 and t < end - 1:
             equity = equity_prev
             halted = S["dd_halt_pct"] is not None and equity < peak * (1 - S["dd_halt_pct"] / 100)
-            held = {p["j"] for p in open_pos}
             cand = []
             for side_name, codes in cands.items():
                 sg = 1 if side_name == "long" else -1
@@ -139,6 +162,19 @@ def run(P: Panel, F: Features, cands: dict, score: dict, exits: dict | None, por
                                  sg, int(j), int(codes[s, j])))
             counts["signals"] += len(cand)
             cand.sort(key=lambda x: -x[0])
+            if retain and s in rot_days:
+                target = {j for _, _, j, _ in cand[:int(S["max_positions"])]}
+                for p in list(open_pos):
+                    if p["j"] in target:
+                        counts["retained"] += 1
+                    else:
+                        counts["rotated_out"] += 1
+                        if np.isfinite(o[t, p["j"]]):
+                            close_pos(p, t, o[t, p["j"]], "rotate_out", False)
+                            open_pos.remove(p)
+                        else:
+                            p["exit_next_open"] = "rotate_out"     # no open today: sell at the next one
+            held = {p["j"] for p in open_pos}
             gross_now = sum(p["qty"] * c[s, p["j"]] if np.isfinite(c[s, p["j"]]) else p["qty"] * p["entry"]
                             for p in open_pos)
             for sc, sg, j, code in cand:
@@ -192,7 +228,7 @@ def run(P: Panel, F: Features, cands: dict, score: dict, exits: dict | None, por
                 stop = entry - sg * dist
                 p = {"j": j, "side": sg, "qty": qty, "entry": entry, "entry_idx": t, "signal_idx": s,
                      "stop": stop, "stop0": stop, "risk_rs": qty * dist, "expiry": expiry,
-                     "last_hold": min(last_hold, end - 1), "best_close": entry, "mfe": 0.0, "mae": 0.0,
+                     "last_hold": end - 1 if retain else min(last_hold, end - 1), "best_close": entry, "mfe": 0.0, "mae": 0.0,
                      "setup": code, "score": sc, "hs_entry": hs, "hs_exit": hs, "entry_cost": entry_cost,
                      "target": entry + sg * X["target_atr"] * atr[s, j] if X["target_atr"] else None}
                 open_pos.append(p)
@@ -230,7 +266,7 @@ def run(P: Panel, F: Features, cands: dict, score: dict, exits: dict | None, por
                 continue
             if ema_exit is not None and np.isfinite(ema_exit[t, j]):
                 if (sg == 1 and c[t, j] < ema_exit[t, j]) or (sg == -1 and c[t, j] > ema_exit[t, j]):
-                    p["exit_next_open"] = True
+                    p["exit_next_open"] = "trend_exit"
             if X["trail_atr"] and np.isfinite(atr[t, j]):
                 if sg == 1:
                     p["best_close"] = max(p["best_close"], c[t, j])
@@ -250,9 +286,10 @@ def run(P: Panel, F: Features, cands: dict, score: dict, exits: dict | None, por
         eq = S["capital"] + cash_pnl + unreal
         k = t - start
         eq_arr[k], expo_arr[k], npos_arr[k] = eq, gross / eq if eq > 0 else 0.0, len(open_pos)
-        equity_prev = eq
+        equity_prev, gross_prev = eq, gross
         peak = max(peak, eq)
 
+    counts["interest_rs"] = round(counts["interest_rs"], 2)
     return Result(trades, eq_arr, expo_arr, npos_arr, start, end, counts)
 
 

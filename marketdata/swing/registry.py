@@ -70,6 +70,8 @@ def normalise(spec: dict) -> dict:
     s["periods"] = {**DEFAULT_PERIODS, **(s.get("periods") or {})}
     s["pass_criteria"] = {**DEFAULT_CRITERIA, **(s.get("pass_criteria") or {})}
     s.setdefault("model", None)
+    if s["exits"].get("rotation_retain") and s["costs"]["vehicle"] != "cash":
+        raise ValueError("exits.rotation_retain needs costs.vehicle 'cash' (futures must exit before expiry)")
     if s["strategy"]["ranker"] == "model" and not s["model"]:
         raise ValueError("ranker 'model' needs a model section")
     return s

@@ -71,4 +71,29 @@ BASELINES = {
         "exits": {"stop_atr": 3.0, "trail_atr": None, "min_sessions_to_expiry": 5},
         "portfolio": {"max_positions": 10, "max_position_pct": 10.0, "risk_pct": 1.5},
     },
+    "rotation-momentum-cash-yield": {
+        "name": "Momentum rotation, futures, idle cash earns 6% (accounting fix of SW-0006)",
+        "hypothesis": ("ONE change vs rotation-momentum (SW-0006), an accounting fix found after seeing its result: "
+                       "futures were charged ~5.5%/yr carry on the notional while the capital not needed as margin "
+                       "earned nothing. Here capital not locked as exchange margin (20% of the futures notional) "
+                       "earns 6.0%/yr (a liquid fund; below the 6.5% cash benchmark). Expected: CAGR roughly 4-5 points "
+                       "higher, same trades. POST-HOC like its parent. " + COMMON_CRITERIA_NOTE),
+        "strategy": {"setups": ["rotation"], "sides": ["long"], "ranker": "momentum", "regime_long": [0, 1, 2, 3, 4]},
+        "exits": {"stop_atr": 3.0, "trail_atr": None, "min_sessions_to_expiry": 5},
+        "portfolio": {"max_positions": 10, "max_position_pct": 10.0, "risk_pct": 1.5,
+                      "cash_yield_pct_year": 6.0, "futures_margin_pct": 20.0},
+    },
+    "rotation-momentum-delivery": {
+        "name": "Momentum rotation in delivery, retained names kept, idle cash earns 6%",
+        "hypothesis": ("Changes vs rotation-momentum-cash-yield, found after seeing SW-0006: delivery (cash) shares "
+                       "instead of futures, so no expiry exit and no carry; on each monthly expiry day only names "
+                       "that left the top 10 are sold and only new names bought (retained names cost nothing), as the "
+                       "momentum top-10 benchmark does. Same signal, ranking, 3-ATR disaster stop and sizing; delivery "
+                       "costs (STT 0.1% both sides, stamp, Rs 16 DP charge per sale). Expected: fewer round trips and "
+                       "a result closer to the momentum benchmark. POST-HOC. " + COMMON_CRITERIA_NOTE),
+        "strategy": {"setups": ["rotation"], "sides": ["long"], "ranker": "momentum", "regime_long": [0, 1, 2, 3, 4]},
+        "exits": {"stop_atr": 3.0, "trail_atr": None, "min_sessions_to_expiry": 5, "rotation_retain": True},
+        "portfolio": {"max_positions": 10, "max_position_pct": 10.0, "risk_pct": 1.5, "cash_yield_pct_year": 6.0},
+        "costs": {"vehicle": "cash"},
+    },
 }
