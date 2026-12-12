@@ -9,8 +9,10 @@ Setups (long; shorts mirror them):
              `pullback_min_trend_q`, beating the NIFTY over 126 sessions) that has dipped: close below ema20
              after a down week (5-session return < 0).
 
-Every candidate also needs: price >= min_price, average traded value >= min_tv_cr crore, >= min_history sessions,
-and the day's market regime in the allowed set for its side.
+Every candidate also needs: price >= min_price, >= min_history sessions, average traded value >= min_tv_cr crore AND
+not in the bottom `min_liq_rank` of that day's F&O stocks by traded value (a relative rule: market turnover grew
+~10x since 2005, so a fixed rupee floor alone would exclude most stocks in early years), and the day's market regime
+in the allowed set for its side.
 
 Rankers (which candidates get the limited slots):
   trend_score  mean of cross-sectional percentile ranks of trend_q90, rs_126, dist_52wh, updown_vol
@@ -24,7 +26,7 @@ import warnings
 
 import numpy as np
 
-from .features import Features, shift
+from .features import Features, pct_rank, shift
 
 DEFAULTS = {
     "setups": ["breakout", "pullback"],
@@ -40,7 +42,8 @@ DEFAULTS = {
     "require_weekly_trend": False,
     "pullback_min_trend_q": 0.25,
     "min_price": 50.0,
-    "min_tv_cr": 20.0,
+    "min_tv_cr": 5.0,
+    "min_liq_rank": 0.25,
     "min_history": 260,
     "seed": 7,
 }
@@ -54,24 +57,10 @@ def merged(spec: dict | None) -> dict:
     return s
 
 
-def pct_rank(x: np.ndarray) -> np.ndarray:
-    """Per-row percentile rank in [0, 1] of the finite values; NaN stays NaN."""
-    out = np.full(x.shape, np.nan)
-    for t in range(x.shape[0]):
-        row = x[t]
-        ok = np.isfinite(row)
-        n = ok.sum()
-        if n < 2:
-            continue
-        r = np.empty(n)
-        r[np.argsort(row[ok], kind="stable")] = np.arange(n)
-        out[t, ok] = r / (n - 1)
-    return out
-
-
 def eligible(F: Features, c: np.ndarray, s: dict) -> np.ndarray:
     with np.errstate(invalid="ignore"):
         return ((c >= s["min_price"]) & (F["tv_avg20"] >= s["min_tv_cr"] * 1e7) &
+                (F["liq_rank"] >= s["min_liq_rank"]) &
                 (F["history"] >= s["min_history"]) & np.isfinite(F["atr14"]) & np.isfinite(F["ema200"]))
 
 

@@ -27,7 +27,7 @@ log = logging.getLogger(__name__)
 FEATURES = ["trend_q90", "rs_63", "rs_126", "mom_12_1", "dist_52wh", "updown_vol", "cmf20", "rel_vol", "vol_ratio",
             "range20_atr", "ext20", "ema50_slope", "adx14", "atr_pct", "ret_5", "ret_21", "wk_trend", "mo_trend"]
 MARKET = ["regime", "breadth50", "breadth200", "vix"]
-MODEL_DEFAULTS = {"type": "logit", "l2": 1.0, "embargo_sessions": 25, "first_test_year": 2010, "min_train": 2000}
+MODEL_DEFAULTS = {"type": "logit", "l2": 1.0, "embargo_sessions": 25, "first_test_year": 2010, "min_train": 800}
 
 
 def outcome(P: Panel, F: Features, s: int, j: int, side: int, X: dict, cost, cal: ExpiryCalendar,

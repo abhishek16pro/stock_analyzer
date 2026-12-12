@@ -83,7 +83,7 @@ def run(P: Panel, F: Features, cands: dict, score: dict, exits: dict | None, por
     eq_arr, expo_arr, npos_arr = np.zeros(n), np.zeros(n), np.zeros(n)
     peak = S["capital"]
     equity_prev = S["capital"]
-    counts = {"signals": 0, "rejected_capacity": 0, "rejected_size": 0, "rejected_no_open": 0,
+    counts = {"signals": 0, "rejected_capacity": 0, "rejected_exposure": 0, "rejected_size": 0, "rejected_no_open": 0,
               "rejected_corr": 0, "rejected_dd_halt": 0, "rejected_expiry": 0}
 
     def close_pos(p: dict, t: int, px: float, reason: str, stop_fill: bool) -> None:
@@ -175,10 +175,13 @@ def run(P: Panel, F: Features, cands: dict, score: dict, exits: dict | None, por
                 qty = min(qty, math.floor(equity * S["max_position_pct"] / 100 / ref))
                 if np.isfinite(tv[s, j]):
                     qty = min(qty, math.floor(tv[s, j] * S["max_participation_pct"] / 100 / ref))
+                if qty < 1:
+                    counts["rejected_size"] += 1          # stop too wide / stock too illiquid for 1 share
+                    continue
                 room = S["max_gross_leverage"] * equity - gross_now
                 qty = min(qty, math.floor(max(room, 0) / ref))
                 if qty < 1:
-                    counts["rejected_size"] += 1
+                    counts["rejected_exposure"] += 1      # no capital left under the exposure limit
                     continue
                 entry = float(o[t, j])
                 hs = float(spread[s, j]) * 100 / 2 if np.isfinite(spread[s, j]) else 0.25

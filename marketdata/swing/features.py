@@ -41,6 +41,7 @@ CATALOG = {
     "ema50_slope": ("ema50_t / ema50_t-10 - 1", 60),
     "adx14": ("Wilder ADX(14)", 28),
     "tv_avg20": ("geometric mean of traded value C*V over 20 sessions (Rs)", 20),
+    "liq_rank": ("percentile rank of tv_avg20 among the F&O stocks with data that day (0 = least liquid)", 20),
     "spread_est": ("Abdi-Ranaldo (2017) bid-ask estimate from C/H/L, 60 sessions, clipped 0.02%-1%", 60),
     "wk_trend": ("last completed week's close > 30-week SMA of weekly closes (+1 / -1)", 150),
     "mo_trend": ("last completed month's close > 10-month SMA of monthly closes (+1 / -1)", 210),
@@ -54,6 +55,21 @@ MARKET_CATALOG = {
     "vix": "INDIA VIX close",
 }
 REGIME_NAMES = ("strong_bear", "weak_bear", "sideways", "weak_bull", "strong_bull")
+
+
+def pct_rank(x: np.ndarray) -> np.ndarray:
+    """Per-row percentile rank in [0, 1] of the finite values; NaN stays NaN."""
+    out = np.full(x.shape, np.nan)
+    for t in range(x.shape[0]):
+        row = x[t]
+        ok = np.isfinite(row)
+        n = ok.sum()
+        if n < 2:
+            continue
+        r = np.empty(n)
+        r[np.argsort(row[ok], kind="stable")] = np.arange(n)
+        out[t, ok] = r / (n - 1)
+    return out
 
 
 def shift(x: np.ndarray, k: int) -> np.ndarray:
@@ -248,6 +264,7 @@ def _compute(p: Panel) -> Features:
     f["ema50_slope"] = f["ema50"] / shift(f["ema50"], 10) - 1
     f["adx14"] = _adx(h, l, c, 14)
     f["tv_avg20"] = np.exp(roll_mean(np.log(np.where(v > 0, c * v, np.nan)), 20, 15))
+    f["liq_rank"] = pct_rank(f["tv_avg20"])
     f["spread_est"] = _abdi_ranaldo(h, l, c, 60)
     f["wk_trend"] = _period_trend(p.days, c, lambda d: d.isocalendar()[:2], 30)
     f["mo_trend"] = _period_trend(p.days, c, lambda d: (d.year, d.month), 10)
