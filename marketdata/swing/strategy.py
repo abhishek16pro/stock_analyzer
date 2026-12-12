@@ -9,6 +9,10 @@ Setups (long; shorts mirror them):
              `pullback_min_trend_q`, beating the NIFTY over 126 sessions) that has dipped: close below ema20
              after a down week (5-session return < 0).
 
+  rotation   (monthly momentum rotation) only on a monthly EXPIRY day: price above ema200 and positive 12-1 month
+             momentum; entered at the next open (first session of the new series) and held to the session before
+             the next expiry. With ranker "momentum" this is cross-sectional momentum traded expiry to expiry.
+
 Every candidate also needs: price >= min_price, >= min_history sessions, average traded value >= min_tv_cr crore AND
 not in the bottom `min_liq_rank` of that day's F&O stocks by traded value (a relative rule: market turnover grew
 ~10x since 2005, so a fixed rupee floor alone would exclude most stocks in early years), and the day's market regime
@@ -47,7 +51,7 @@ DEFAULTS = {
     "min_history": 260,
     "seed": 7,
 }
-SETUP_CODES = {"breakout": 1, "pullback": 2}
+SETUP_CODES = {"breakout": 1, "pullback": 2, "rotation": 3}
 SETUP_NAMES = {v: k for k, v in SETUP_CODES.items()}
 
 
@@ -64,9 +68,16 @@ def eligible(F: Features, c: np.ndarray, s: dict) -> np.ndarray:
                 (F["history"] >= s["min_history"]) & np.isfinite(F["atr14"]) & np.isfinite(F["ema200"]))
 
 
-def candidates(F: Features, c: np.ndarray, spec: dict | None = None) -> dict:
-    """Boolean (T, N) masks per side and setup codes, on the SIGNAL day."""
+def candidates(F: Features, c: np.ndarray, spec: dict | None = None, cal=None) -> dict:
+    """Setup codes (T, N) per side, on the SIGNAL day (0 = no candidate). `cal` (ExpiryCalendar) is needed for
+    the rotation setup."""
     s = merged(spec)
+    expiry_day = np.zeros(c.shape[0], bool)
+    if "rotation" in s["setups"]:
+        if cal is None:
+            raise ValueError("the rotation setup needs the expiry calendar")
+        idx = cal.exp_idx[cal.exp_idx < c.shape[0]]
+        expiry_day[idx] = True
     with warnings.catch_warnings(), np.errstate(invalid="ignore"):
         warnings.simplefilter("ignore", RuntimeWarning)
         el = eligible(F, c, s)
@@ -100,6 +111,10 @@ def candidates(F: Features, c: np.ndarray, spec: dict | None = None) -> dict:
                 bo &= wk
                 pb &= wk
             code = np.zeros(c.shape, np.int8)
+            if "rotation" in s["setups"]:
+                mom = F["mom_12_1"]
+                rot = expiry_day[:, None] & ((c > e200) & (mom > 0) if sg == 1 else (c < e200) & (mom < 0))
+                code = np.where(rot, SETUP_CODES["rotation"], code)
             if "pullback" in s["setups"]:
                 code = np.where(pb, SETUP_CODES["pullback"], code)
             if "breakout" in s["setups"]:

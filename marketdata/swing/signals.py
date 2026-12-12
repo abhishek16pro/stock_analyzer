@@ -22,7 +22,7 @@ def next_session(exp_id: str, capital: float | None = None, top: int = 20) -> di
     P, F, cal = registry.data()
     s = P.T - 1
     st = spec["strategy"]
-    cands = strategy.candidates(F, P.c, st)
+    cands = strategy.candidates(F, P.c, st, cal)
     if st["ranker"] == "model":
         from . import ml
         sc = ml.walk_forward_scores(P, F, cands, spec, cal, window=(s + 1, s + 2))
@@ -58,4 +58,8 @@ def next_session(exp_id: str, capital: float | None = None, top: int = 20) -> di
     return {"experiment": exp_id, "signal_day": str(P.days[s]), "regime": REGIME_NAMES[int(F["regime"][s])],
             "breadth50_pct": round(float(F.m["breadth50"][s]) * 100, 1), "capital": capital,
             "max_positions": S["max_positions"], "candidates": len(rows), "top": rows[:top],
-            "universe": len(P.symbols)}
+            "universe": len(P.symbols),
+            "next_expiry": str(cal.expiries[int(np.searchsorted(cal.exp_idx, s, side="left"))])
+            if np.searchsorted(cal.exp_idx, s, side="left") < len(cal.expiries) else None,
+            "rotation_note": ("rotation experiments only signal on an expiry day; the next one is next_expiry"
+                              if "rotation" in st["setups"] else None)}

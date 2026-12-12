@@ -22,7 +22,7 @@ from dataclasses import dataclass, field
 
 import numpy as np
 
-from .costs import CostModel
+from .costs import CostModel, tiered_spread
 from .expiry import ExpiryCalendar
 from .features import REGIME_NAMES, Features
 from .panel import Panel
@@ -71,7 +71,8 @@ def run(P: Panel, F: Features, cands: dict, score: dict, exits: dict | None, por
     S = _merged(PORTFOLIO_DEFAULTS, portfolio)
     cal = cal or ExpiryCalendar(P.days)
     o, h, l, c = P.o, P.h, P.l, P.c
-    atr, spread, tv = F["atr14"], F["spread_est"], F["tv_avg20"]
+    atr, tv = F["atr14"], F["tv_avg20"]
+    spread = spread_array(F, c, cost)
     regime = F["regime"]
     ema_exit = F[X["trend_exit"]] if X["trend_exit"] else None
     logret = np.log(c) - np.log(np.roll(c, 1, axis=0)) if S["corr_cap"] else None
@@ -253,6 +254,13 @@ def run(P: Panel, F: Features, cands: dict, score: dict, exits: dict | None, por
         peak = max(peak, eq)
 
     return Result(trades, eq_arr, expo_arr, npos_arr, start, end, counts)
+
+
+def spread_array(F, c: np.ndarray, cost: CostModel) -> np.ndarray:
+    """(T, N) full spread as a fraction, per the cost model's spread_model."""
+    if getattr(cost, "spread_model", "abdi_ranaldo") == "tiered":
+        return tiered_spread(F["tv_avg20"], c)
+    return F["spread_est"]
 
 
 def _last_close(c: np.ndarray, t: int, j: int) -> float:

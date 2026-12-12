@@ -8,8 +8,12 @@ Statutory rates in force in 2026 (edit here if they change); the broker part is 
   brokerage per order: the lower of a flat Rs amount and a % of the order value (discount-broker model)
 
 Not from history, therefore ESTIMATES (reports say so and show 1x / 0.75x / 0.5x / 0.25x):
-  spread    per stock and day: Abdi-Ranaldo estimate from daily C/H/L (features.spread_est); half of it is paid
-            on every fill, plus `impact_pct` per side; stop orders pay an extra `stop_slip_pct`
+  spread    per stock and day, `spread_model`:
+              "tiered" (default since SW-0006): by the stock's average traded value - >= Rs 500 cr 0.03%,
+                       >= 100 cr 0.05%, >= 25 cr 0.10%, else 0.20% - and never below one tick (0.05) / price;
+              "abdi_ranaldo" (SW-0001..0005): estimated from daily C/H/L. Checked against known spreads it is
+                       unreliable (RELIANCE 0.16%, INFY 0.26% in 2024 vs ~0.01-0.02% real) and was replaced.
+            half of it is paid on every fill, plus `impact_pct` per side; stop orders pay an extra `stop_slip_pct`
   carry     a long future costs about (interest - dividend yield) per year vs the spot price series; a short
             future would earn it, but that credit is NOT counted (conservative)
 
@@ -37,6 +41,7 @@ class CostModel:
     stop_slip_pct: float = 0.05         # % extra when a stop order fills
     carry_pct_year: float = 5.5         # futures, longs only: interest minus dividend yield
     mult: float = 1.0                   # cost sensitivity multiplier (1, 0.75, 0.5, 0.25)
+    spread_model: str = "tiered"        # tiered | abdi_ranaldo (see module doc)
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -74,7 +79,24 @@ class CostModel:
                 "half_spread_pct": half_spread_pct}
 
 
+TIERS = ((500e7, 0.03), (100e7, 0.05), (25e7, 0.10), (0.0, 0.20))   # (min avg traded value Rs, full spread %)
+TICK = 0.05
+
+
+def tiered_spread(tv, price):
+    """Full spread as a FRACTION (same unit as features.spread_est), arrays or scalars."""
+    import numpy as np
+    tv = np.asarray(tv, dtype=float)
+    pct = np.full(tv.shape, TIERS[-1][1])
+    for lo, sp in reversed(TIERS[:-1]):
+        pct = np.where(tv >= lo, sp, pct)
+    with np.errstate(invalid="ignore", divide="ignore"):
+        frac = np.maximum(pct / 100, TICK / np.asarray(price, dtype=float))
+    return np.where(np.isfinite(frac), frac, TIERS[-1][1] / 100)
+
+
 def from_dict(d: dict | None) -> CostModel:
     d = dict(d or {})
+    d.setdefault("spread_model", "abdi_ranaldo")      # specs frozen before the field existed (SW-0001..0005)
     allowed = CostModel.__dataclass_fields__
     return CostModel(**{k: v for k, v in d.items() if k in allowed})

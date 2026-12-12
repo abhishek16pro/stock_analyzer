@@ -66,7 +66,7 @@ def normalise(spec: dict) -> dict:
     s["strategy"] = strategy.merged(s.get("strategy"))
     s["exits"] = {**simulate.EXIT_DEFAULTS, **(s.get("exits") or {})}
     s["portfolio"] = {**simulate.PORTFOLIO_DEFAULTS, **(s.get("portfolio") or {})}
-    s["costs"] = cost_from_dict(s.get("costs")).to_dict()
+    s["costs"] = cost_from_dict({"spread_model": "tiered", **(s.get("costs") or {})}).to_dict()
     s["periods"] = {**DEFAULT_PERIODS, **(s.get("periods") or {})}
     s["pass_criteria"] = {**DEFAULT_CRITERIA, **(s.get("pass_criteria") or {})}
     s.setdefault("model", None)
@@ -143,7 +143,7 @@ def evaluate(spec: dict, holdout: bool = False, trial_sharpes: list[float] | Non
     if end - start < 60:
         raise RuntimeError("evaluation period shorter than 60 sessions")
     st = spec["strategy"]
-    cands = strategy.candidates(F, P.c, st)
+    cands = strategy.candidates(F, P.c, st, cal)
     if st["ranker"] == "model":
         from . import ml
         sc = ml.walk_forward_scores(P, F, cands, spec, cal, holdout=holdout)

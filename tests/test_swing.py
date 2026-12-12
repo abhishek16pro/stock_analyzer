@@ -279,3 +279,25 @@ class BreakTest(unittest.TestCase):
         self.assertEqual(pn.find_breaks(crash), [])
         gap = np.array([100.0] + [np.nan] * 25 + [100.0])     # 25 sessions without candles
         self.assertEqual(len(pn.find_breaks(gap)), 1)
+
+
+class RotationTest(unittest.TestCase):
+    def test_rotation_signals_only_on_expiry_days_and_holds_to_next_expiry(self):
+        P = synthetic(T=900, N=6, seed=4)
+        F = features.compute(P)
+        cal = expiry.ExpiryCalendar(P.days)
+        spec = {"setups": ["rotation"], "ranker": "momentum", "min_tv_cr": 0, "min_liq_rank": 0, "min_history": 260}
+        codes = strategy.candidates(F, P.c, spec, cal)["long"]
+        sig_days = set(np.nonzero(codes.any(axis=1))[0].tolist())
+        self.assertTrue(sig_days)
+        self.assertTrue(sig_days <= set(cal.exp_idx.tolist()))
+        sc = strategy.scores(F, spec)
+        res = simulate.run(P, F, {"long": codes}, sc, {"stop_atr": 50, "trail_atr": None}, {"capital": 1e7}, costs.CostModel(),
+                           300, P.T, cal)
+        for t in res.trades[:20]:
+            if t["reason"] == "expiry":
+                self.assertEqual(P.days.index(t["exit_day"]) + 1, P.days.index(t["expiry"]))   # out the session before
+
+    def test_tiered_spread(self):
+        sp = costs.tiered_spread(np.array([600e7, 150e7, 30e7, 1e7]), np.array([1000.0, 1000.0, 1000.0, 20.0]))
+        self.assertTrue(np.allclose(sp * 100, [0.03, 0.05, 0.10, 0.25]))   # last: tick 0.05 on Rs 20 = 0.25%

@@ -48,4 +48,27 @@ BASELINES = {
         "strategy": {"setups": ["breakout", "pullback"], "sides": ["long"], "ranker": "model"},
         "model": {"type": "logit", "l2": 1.0, "embargo_sessions": 25, "first_test_year": 2010},
     },
+    "rotation-momentum": {
+        "name": "Momentum rotation, expiry to expiry (long futures, top 10)",
+        "hypothesis": ("POST-HOC, disclosed: suggested by the momentum top-10 benchmark seen in SW-0001..0005 "
+                       "(research-period CAGR 27.5%, Sharpe 1.17), so the research period cannot validate it; only the "
+                       "untouched holdout can. On each monthly expiry day buy the 10 F&O stocks with the best 12-1 "
+                       "month momentum that trade above their 200-EMA, as near-month futures at the next open, about "
+                       "10% of equity each, a 3-ATR disaster stop, and exit on the session before the next expiry. "
+                       "Expected: net positive after futures costs and carry, beating the F&O equal-weight universe. "
+                       + COMMON_CRITERIA_NOTE),
+        "strategy": {"setups": ["rotation"], "sides": ["long"], "ranker": "momentum", "regime_long": [0, 1, 2, 3, 4]},
+        "exits": {"stop_atr": 3.0, "trail_atr": None, "min_sessions_to_expiry": 5},
+        "portfolio": {"max_positions": 10, "max_position_pct": 10.0, "risk_pct": 1.5},
+    },
+    "rotation-momentum-regime": {
+        "name": "Momentum rotation with market-regime filter (long futures, top 10)",
+        "hypothesis": ("ONE change vs rotation-momentum: new positions only when the market regime is sideways or "
+                       "better (NIFTY 50 trend + breadth), cash otherwise. Expected: smaller drawdowns (momentum "
+                       "crashes happen in bear markets) at a similar or better Sharpe. POST-HOC like its parent. "
+                       + COMMON_CRITERIA_NOTE),
+        "strategy": {"setups": ["rotation"], "sides": ["long"], "ranker": "momentum", "regime_long": [2, 3, 4]},
+        "exits": {"stop_atr": 3.0, "trail_atr": None, "min_sessions_to_expiry": 5},
+        "portfolio": {"max_positions": 10, "max_position_pct": 10.0, "risk_pct": 1.5},
+    },
 }

@@ -31,7 +31,7 @@ MODEL_DEFAULTS = {"type": "logit", "l2": 1.0, "embargo_sessions": 25, "first_tes
 
 
 def outcome(P: Panel, F: Features, s: int, j: int, side: int, X: dict, cost, cal: ExpiryCalendar,
-            notional: float = 500000.0) -> tuple[int, float, float] | None:
+            notional: float = 500000.0, sp: np.ndarray | None = None) -> tuple[int, float, float] | None:
     """(exit index, net R, net %) of one trade signalled on day s, alone (no portfolio). Same rules as simulate."""
     o, h, l, c = P.o, P.h, P.l, P.c
     t = s + 1
@@ -47,7 +47,9 @@ def outcome(P: Panel, F: Features, s: int, j: int, side: int, X: dict, cost, cal
     best = entry
     target = entry + side * X["target_atr"] * F["atr14"][s, j] if X["target_atr"] else None
     ema_exit = F[X["trend_exit"]] if X["trend_exit"] else None
-    sp = F["spread_est"]
+    if sp is None:
+        from .simulate import spread_array
+        sp = spread_array(F, c, cost)
     hs_in = float(sp[s, j]) * 50 if np.isfinite(sp[s, j]) else 0.25
     hs_out, pending, k = hs_in, False, t
     px, stop_fill = None, False
@@ -143,13 +145,15 @@ class Scaler:
 def samples(P: Panel, F: Features, cands: dict, spec: dict, cal: ExpiryCalendar) -> dict:
     X = {**EXIT_DEFAULTS, **spec["exits"]}
     cost = cost_from_dict(spec["costs"])
+    from .simulate import spread_array
+    sp = spread_array(F, P.c, cost)
     out = {}
     for side_name, codes in cands.items():
         sg = 1 if side_name == "long" else -1
         rows, cols = np.nonzero(codes)
         keep, exit_idx, net_r = [], [], []
         for i, (s, j) in enumerate(zip(rows, cols)):
-            r = outcome(P, F, int(s), int(j), sg, X, cost, cal)
+            r = outcome(P, F, int(s), int(j), sg, X, cost, cal, sp=sp)
             if r is None:
                 continue
             keep.append(i)

@@ -75,7 +75,7 @@ export default function SwingNewExperiment({ overview, onDone }: { overview?: Sw
                   value={hyp} onChange={(e) => setHyp(e.target.value)} />
         <div className="row" style={{ marginTop: 10 }}>
           <span className="muted">Setups</span>
-          {["breakout", "pullback"].map((s) => <label className="chk" key={s}><input type="checkbox" checked={setups.includes(s)} onChange={() => toggle(setups, setSetups, s)} />{s}</label>)}
+          {["breakout", "pullback", "rotation"].map((s) => <label className="chk" key={s}><input type="checkbox" checked={setups.includes(s)} onChange={() => toggle(setups, setSetups, s)} />{s}</label>)}
           <span className="muted" style={{ marginLeft: 12 }}>Sides</span>
           {["long", "short"].map((s) => <label className="chk" key={s}><input type="checkbox" checked={sides.includes(s)} onChange={() => toggle(sides, setSides, s)} />{s}</label>)}
           <span className="muted" style={{ marginLeft: 12 }}>Ranking</span>
