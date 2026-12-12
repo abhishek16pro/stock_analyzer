@@ -18,7 +18,8 @@ export default function SwingNewExperiment({ overview, onDone }: { overview?: Sw
   const [vehicle, setVehicle] = useState("futures");
   const [regLong, setRegLong] = useState<string[]>(["2", "3", "4"]);
   const [n, setN] = useState({ stop_atr: "2", trail_atr: "3", max_positions: "10", risk_pct: "1", capital: "1000000",
-                               breakout_min_rel_vol: "1.5", min_sessions_to_expiry: "5" });
+                               breakout_min_rel_vol: "1.5", min_sessions_to_expiry: "5", cash_yield_pct_year: "0" });
+  const [retain, setRetain] = useState(false);
   const [contraction, setContraction] = useState(false);
   const [weekly, setWeekly] = useState(false);
   const [trendExit, setTrendExit] = useState("");
@@ -32,14 +33,16 @@ export default function SwingNewExperiment({ overview, onDone }: { overview?: Sw
       onDone(r.id);
     } catch (e) { toast((e as Error).message, "err"); } finally { setBusy(false); }
   };
+  const canRetain = vehicle === "cash" && setups.includes("rotation");
   const submit = async () => {
     const spec = {
       name, hypothesis: hyp,
       strategy: { setups, sides, ranker, regime_long: regLong.map(Number), breakout_min_rel_vol: Number(n.breakout_min_rel_vol),
                   require_contraction: contraction, require_weekly_trend: weekly },
       exits: { stop_atr: Number(n.stop_atr), trail_atr: Number(n.trail_atr) || null, trend_exit: trendExit || null,
-               min_sessions_to_expiry: Number(n.min_sessions_to_expiry) },
-      portfolio: { max_positions: Number(n.max_positions), risk_pct: Number(n.risk_pct), capital: Number(n.capital) },
+               min_sessions_to_expiry: Number(n.min_sessions_to_expiry), rotation_retain: canRetain && retain },
+      portfolio: { max_positions: Number(n.max_positions), risk_pct: Number(n.risk_pct), capital: Number(n.capital),
+                   cash_yield_pct_year: Number(n.cash_yield_pct_year) || 0 },
       costs: { vehicle },
       ...(ranker === "model" ? { model: { type: "logit", l2: 1.0, embargo_sessions: 25, first_test_year: 2010 } } : {}),
     };
@@ -96,6 +99,8 @@ export default function SwingNewExperiment({ overview, onDone }: { overview?: Sw
         </div>
         <div className="row" style={{ marginTop: 10 }}>
           {field("max_positions", "Max positions")}{field("risk_pct", "Risk % / trade")}{field("capital", "Capital ₹")}
+          {field("cash_yield_pct_year", "Idle cash earns % / yr")}
+          {canRetain && <label className="chk"><input type="checkbox" checked={retain} onChange={(e) => setRetain(e.target.checked)} />Keep names still in the top set (no expiry exit)</label>}
           <label className="chk"><input type="checkbox" checked={contraction} onChange={(e) => setContraction(e.target.checked)} />Breakout needs a volatility contraction</label>
           <label className="chk"><input type="checkbox" checked={weekly} onChange={(e) => setWeekly(e.target.checked)} />Weekly trend must agree</label>
           <label className="muted">Trend exit <select value={trendExit} onChange={(e) => setTrendExit(e.target.value)}>

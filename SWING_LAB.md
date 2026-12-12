@@ -46,6 +46,13 @@ the candles change.
 - **Sizing**: shares = 1% of equity ÷ stop distance, capped at 20% of equity per position, 2% of the stock's average
   traded value, total exposure ≤ 1× equity (no leverage), at most 10 positions. Lot feasibility at today's lot sizes
   is reported.
+- **Rotation** (setup *rotation*): signals only on monthly expiry days (close > EMA200, 12-1 momentum > 0), the top
+  `max_positions` by score are bought. With futures every position exits before the next expiry. With delivery and
+  `exits.rotation_retain`, names still in the next top set are kept (no expiry exit, no cost) and only the names
+  that dropped out are sold (`rotate_out`).
+- **Idle cash** (`portfolio.cash_yield_pct_year`, default 0 = off): capital not tied up earns a liquid-fund rate,
+  credited daily. Futures tie up only the margin (`futures_margin_pct`, 20% of the notional); delivery ties up the
+  whole position. It shows in equity, CAGR, Sharpe and drawdown, not in per-trade returns.
 
 Expiry: last Thursday of the month until Aug 2025, last Tuesday from Sep 2025, the previous trading day when that
 day is a holiday (`expiry.py`).
