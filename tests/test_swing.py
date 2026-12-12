@@ -353,3 +353,65 @@ class CashAndRetainTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             simulate.run(P, F, {"long": codes}, {"long": np.ones((T, 2))}, ex, {"capital": 1e6},
                          costs.CostModel("futures"), 1, T, cal)
+
+
+def _zip(name: str, text: str) -> bytes:
+    import io as _io
+    import zipfile as _zf
+    buf = _io.BytesIO()
+    with _zf.ZipFile(buf, "w") as z:
+        z.writestr(name, text)
+    return buf.getvalue()
+
+
+class MembershipTest(unittest.TestCase):
+    def test_parse_old_and_udiff_bhavcopies_keep_near_month_stock_futures(self):
+        from marketdata.swing import membership as mb
+        old = ("INSTRUMENT,SYMBOL,EXPIRY_DT,STRIKE_PR,OPTION_TYP,OPEN,HIGH,LOW,CLOSE,SETTLE_PR,CONTRACTS,VAL_INLAKH,"
+               "OPEN_INT,CHG_IN_OI,TIMESTAMP,\n"
+               "FUTIDX,NIFTY,25-Jan-2012,0,XX,1,1,1,4700,1,1,10,1,1,02-JAN-2012,\n"
+               "FUTSTK,ACC,23-Feb-2012,0,XX,1,1,1,1100,1,1,5,1,1,02-JAN-2012,\n"
+               "FUTSTK,ACC,25-Jan-2012,0,XX,1,1,1,1090,1,1,50,1,1,02-JAN-2012,\n"
+               "OPTSTK,SBIN,25-Jan-2012,1800,CE,1,1,1,20,1,1,5,1,1,02-JAN-2012,\n")
+        got = mb.parse_bhav(_zip("fo02JAN2012bhav.csv", old))
+        self.assertEqual(got, {"ACC": (1090.0, 50e5)})                  # near month; index futures, options out
+        new = ("TradDt,BizDt,Sgmt,Src,FinInstrmTp,FinInstrmId,ISIN,TckrSymb,SctySrs,XpryDt,FininstrmActlXpryDt,"
+               "StrkPric,OptnTp,FinInstrmNm,OpnPric,HghPric,LwPric,ClsPric,LastPric,PrvsClsgPric,UndrlygPric,"
+               "SttlmPric,OpnIntrst,ChngInOpnIntrst,TtlTradgVol,TtlTrfVal,TtlNbOfTxsExctd,SsnId,NewBrdLotQty,Rmks,"
+               "Rsvd1,Rsvd2,Rsvd3,Rsvd4\n"
+               "2025-01-03,2025-01-03,FO,NSE,STF,1,,LICHSGFIN,,2025-02-27,2025-02-27,,,X,1,1,1,616.7,1,1,1,1,1,1,1,"
+               "1000,1,F1,1000,,,,,\n"
+               "2025-01-03,2025-01-03,FO,NSE,STF,2,,LICHSGFIN,,2025-01-30,2025-01-30,,,X,1,1,1,612.0,1,1,1,1,1,1,1,"
+               "5000,1,F1,1000,,,,,\n"
+               "2025-01-03,2025-01-03,FO,NSE,IDF,3,,NIFTY,,2025-01-30,2025-01-30,,,X,1,1,1,24000,1,1,1,1,1,1,1,"
+               "9,1,F1,75,,,,,\n")
+        self.assertEqual(mb.parse_bhav(_zip("x.csv", new)), {"LICHSGFIN": (612.0, 5000.0)})
+
+    def test_renames_are_followed_only_after_the_day_seen(self):
+        from marketdata.swing import membership as mb
+        ch = [(date(2020, 1, 1), "A", "B"), (date(2022, 1, 1), "B", "C")]
+        self.assertEqual(mb.current_symbol("A", date(2019, 6, 1), ch), "C")
+        self.assertEqual(mb.current_symbol("B", date(2021, 6, 1), ch), "C")
+        self.assertEqual(mb.current_symbol("C", date(2023, 6, 1), ch), "C")
+        self.assertEqual(mb.current_symbol("A", date(2021, 6, 1), ch), "A")   # an old ticker reused later stays
+
+    def test_cycles_start_the_session_after_each_expiry(self):
+        from marketdata.swing import membership as mb
+        days = weekdays(date(2024, 1, 1), 70)
+        cyc = mb.cycles(days, date(2024, 1, 1))
+        self.assertEqual(cyc[0], (date(2024, 1, 26), date(2024, 2, 29)))
+        self.assertEqual(cyc[1], (date(2024, 3, 1), date(2024, 3, 28)))
+
+    def test_member_mask_limits_candidates_ranks_and_breadth(self):
+        P = synthetic(T=700, N=6, seed=3)
+        F0 = features.compute(P)
+        P.member = np.ones((P.T, 6), bool)
+        P.member[:, 5] = False                                   # stock 5 never in F&O
+        P.member[400:, 4] = False                                # stock 4 dropped on day 400
+        F = features.compute(P)
+        spec = {"min_tv_cr": 0, "min_liq_rank": 0, "min_history": 100}
+        el = strategy.eligible(F, P.c, strategy.merged(spec))
+        self.assertFalse(el[:, 5].any())
+        self.assertFalse(el[399:, 4].any())                      # signal on 399 enters on 400: not allowed
+        self.assertTrue(np.isnan(F["liq_rank"][:, 5]).all())
+        self.assertNotIn("member", F0.f)                         # "current" panels are unchanged

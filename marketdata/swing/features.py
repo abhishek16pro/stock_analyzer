@@ -264,7 +264,14 @@ def _compute(p: Panel) -> Features:
     f["ema50_slope"] = f["ema50"] / shift(f["ema50"], 10) - 1
     f["adx14"] = _adx(h, l, c, 14)
     f["tv_avg20"] = np.exp(roll_mean(np.log(np.where(v > 0, c * v, np.nan)), 20, 15))
-    f["liq_rank"] = pct_rank(f["tv_avg20"])
+    member = p.member
+    if member is not None:
+        # point-in-time universe: a stock is a candidate on signal day s only if it is in F&O in the cycle of the
+        # entry day s+1 (announced weeks ahead by NSE); ranks and breadth are taken among members only
+        f["member"] = np.vstack([member[1:], member[-1:]])
+        f["liq_rank"] = pct_rank(np.where(f["member"], f["tv_avg20"], np.nan))
+    else:
+        f["liq_rank"] = pct_rank(f["tv_avg20"])
     f["spread_est"] = _abdi_ranaldo(h, l, c, 60)
     f["wk_trend"] = _period_trend(p.days, c, lambda d: d.isocalendar()[:2], 30)
     f["mo_trend"] = _period_trend(p.days, c, lambda d: (d.year, d.month), 10)
@@ -274,6 +281,8 @@ def _compute(p: Panel) -> Features:
     m["nifty"] = n50
     m["nifty_ema50"], m["nifty_ema200"] = ema(n50, 50), ema(n50, 200)
     valid50, valid200 = np.isfinite(f["ema50"]), np.isfinite(f["ema200"])
+    if member is not None:
+        valid50, valid200 = valid50 & member, valid200 & member
     m["breadth50"] = np.sum((c > f["ema50"]) & valid50, axis=1) / np.maximum(valid50.sum(axis=1), 1)
     m["breadth200"] = np.sum((c > f["ema200"]) & valid200, axis=1) / np.maximum(valid200.sum(axis=1), 1)
     score = ((n50 > m["nifty_ema50"]).astype(int) + (n50 > m["nifty_ema200"]) +

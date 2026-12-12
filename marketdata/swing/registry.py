@@ -70,6 +70,8 @@ def normalise(spec: dict) -> dict:
     s["periods"] = {**DEFAULT_PERIODS, **(s.get("periods") or {})}
     s["pass_criteria"] = {**DEFAULT_CRITERIA, **(s.get("pass_criteria") or {})}
     s.setdefault("model", None)
+    if s["strategy"]["universe"] not in panel.UNIVERSES:
+        raise ValueError(f"strategy.universe must be one of {panel.UNIVERSES}")
     if s["exits"].get("rotation_retain") and s["costs"]["vehicle"] != "cash":
         raise ValueError("exits.rotation_retain needs costs.vehicle 'cash' (futures must exit before expiry)")
     if s["strategy"]["ranker"] == "model" and not s["model"]:
@@ -121,13 +123,13 @@ def _check_frozen(e: dict) -> None:
 _CACHE: dict = {}
 
 
-def data():
-    P = panel.load()
-    key = (len(P.days), P.days[-1], float(np.nansum(P.c[-1])))
-    if _CACHE.get("key") != key:
-        _CACHE.clear()
-        _CACHE.update(key=key, P=P, F=features.compute(P), cal=ExpiryCalendar(P.days))
-    return _CACHE["P"], _CACHE["F"], _CACHE["cal"]
+def data(universe_kind: str = "current"):
+    P = panel.load(universe_kind=universe_kind)
+    key = (len(P.days), P.days[-1], len(P.symbols), float(np.nansum(P.c[-1])))
+    hit = _CACHE.get(universe_kind)
+    if not hit or hit["key"] != key:
+        hit = _CACHE[universe_kind] = {"key": key, "P": P, "F": features.compute(P), "cal": ExpiryCalendar(P.days)}
+    return hit["P"], hit["F"], hit["cal"]
 
 
 def _span(P, periods: dict, holdout: bool) -> tuple[int, int]:
@@ -140,7 +142,7 @@ def _span(P, periods: dict, holdout: bool) -> tuple[int, int]:
 
 def evaluate(spec: dict, holdout: bool = False, trial_sharpes: list[float] | None = None) -> tuple[dict, list[dict]]:
     """Run one normalised spec on the research period (or the holdout) and build its report."""
-    P, F, cal = data()
+    P, F, cal = data(spec["strategy"].get("universe", "current"))
     start, end = _span(P, spec["periods"], holdout)
     if end - start < 60:
         raise RuntimeError("evaluation period shorter than 60 sessions")
@@ -196,7 +198,9 @@ def evaluate(spec: dict, holdout: bool = False, trial_sharpes: list[float] | Non
         "lot_feasibility_pct": round(len(feasible) / len(trades) * 100, 1) if trades else None,
         "curves": _curves(days, ret, bench),
         "notes": [
-            "Universe = today's F&O stocks (survivorship bias, see the data-quality report).",
+            ("Universe = F&O stocks as they were in each expiry cycle (NSE bhavcopies); members Fyers cannot "
+             "serve (delisted / merged) are missing." if spec["strategy"].get("universe") == "pit" else
+             "Universe = today's F&O stocks (survivorship bias, see the data-quality report)."),
             "Spreads are estimates (Abdi-Ranaldo from daily candles), not measured quotes.",
             "Sized in shares; F&O trades in whole lots (lot_feasibility_pct = trades big enough for 1 lot today).",
             "Option buying is not simulated: it needs real option premiums.",

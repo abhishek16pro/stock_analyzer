@@ -262,6 +262,18 @@ CREATE TABLE IF NOT EXISTS fo_universe (
     last_seen  DATE    NOT NULL,
     active     BOOLEAN NOT NULL DEFAULT TRUE
 );
+-- Point-in-time F&O list: every stock with stock futures at the start of each monthly expiry cycle (NSE bhavcopy).
+CREATE TABLE IF NOT EXISTS fo_membership (
+    cycle_start  DATE   NOT NULL,          -- first session after the previous expiry
+    cycle_expiry DATE   NOT NULL,
+    bhav_date    DATE   NOT NULL,          -- bhavcopy actually read (cycle_start, or 1-2 sessions later)
+    nse_symbol   TEXT   NOT NULL,          -- ticker on that day
+    symbol       TEXT   NOT NULL,          -- today's ticker, NSE:XYZ-EQ (renames followed)
+    fut_close    DOUBLE PRECISION,         -- near-month futures close that day (unadjusted)
+    fut_value    DOUBLE PRECISION,         -- near-month futures traded value that day, Rs
+    PRIMARY KEY (cycle_start, nse_symbol)
+);
+CREATE INDEX IF NOT EXISTS fo_membership_symbol ON fo_membership (symbol);
 -- Experiments are insert-only: the spec is frozen when registered (before it runs); results are written once.
 CREATE TABLE IF NOT EXISTS swing_experiments (
     id             TEXT        PRIMARY KEY,   -- SW-0001

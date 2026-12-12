@@ -11,6 +11,10 @@ earlier candles are set to NaN, so no feature, signal or trade spans a break. Ev
 in the quality report. Genuine large moves (COVID 2020, PSU-bank recap +30-46%, YES BANK -56%) stay.
 
 Cached in data/cache/swing_panel.npz, rebuilt whenever the daily candles change (row count / last ingest).
+
+Two universes: "current" (today's F&O list applied to all history: the frozen SW-0001..0010 setting) and "pit"
+(point in time: today's list + former members with candles, and `member` marks which stocks were in F&O in
+each expiry cycle; see membership.py). Each has its own cache file.
 """
 from __future__ import annotations
 
@@ -47,6 +51,7 @@ class Panel:
     index_ohlc: dict[str, tuple]  # index symbol -> (o, h, l, c)
     bad_bars: dict[str, int]      # stock -> candles dropped for OHLC violations
     breaks: dict[str, list] = None  # stock -> [(day, move %, reason)]; history restarts after the last one
+    member: np.ndarray | None = None  # (T, N) bool, "pit" panels only: in F&O in the cycle containing day t
 
     @property
     def T(self) -> int:
@@ -122,19 +127,37 @@ def apply_breaks(days, stocks, o, h, l, c, v) -> dict[str, list]:
     return out
 
 
-def load(use_cache: bool = True) -> Panel:
+UNIVERSES = ("current", "pit")
+
+
+def load(use_cache: bool = True, universe_kind: str = "current") -> Panel:
+    if universe_kind not in UNIVERSES:
+        raise ValueError(f"universe must be one of {UNIVERSES}")
+    pit = universe_kind == "pit"
+    cache = CACHE.with_name("swing_panel_pit.npz") if pit else CACHE
     with pg.connect() as conn:
-        stocks = universe.stocks(conn)
+        if pit:
+            from . import membership
+            stocks = membership.panel_symbols(conn)
+        else:
+            stocks = universe.stocks(conn)
         indices = list(universe.INDICES)
-        fp = _fingerprint(conn, stocks + indices)
-        if use_cache and CACHE.exists():
-            z = np.load(CACHE, allow_pickle=False)
+        fp = _fingerprint(conn, stocks + indices) + (f"|{membership.fingerprint(conn)}" if pit else "")
+        p = None
+        if use_cache and cache.exists():
+            z = np.load(cache, allow_pickle=False)
             if str(z["fp"]) == fp:
-                return _from_npz(z)
-        p = build(conn, stocks, indices)
-    CACHE.parent.mkdir(parents=True, exist_ok=True)
+                p = _from_npz(z)
+        fresh = p is None
+        if fresh:
+            p = build(conn, stocks, indices)
+        if pit:
+            p.member = membership.mask(conn, p.days, p.symbols)
+    if not fresh:
+        return p
+    cache.parent.mkdir(parents=True, exist_ok=True)
     np.savez_compressed(
-        CACHE, fp=np.array(fp), days=np.array([d.toordinal() for d in p.days]), symbols=np.array(p.symbols),
+        cache, fp=np.array(fp), days=np.array([d.toordinal() for d in p.days]), symbols=np.array(p.symbols),
         o=p.o, h=p.h, l=p.l, c=p.c, v=p.v, idx_names=np.array(list(p.index_ohlc)),
         idx=np.stack([np.stack(p.index_ohlc[s]) for s in p.index_ohlc]),
         bad_names=np.array(list(p.bad_bars) or [""]), bad_counts=np.array(list(p.bad_bars.values()) or [0]),

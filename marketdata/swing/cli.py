@@ -3,6 +3,8 @@
   sync-universe            F&O stock list from the Fyers NSE_FO master
   download [--full]        daily candles from 1998 for F&O stocks + indices (existing collector)
   topup                    daily incremental update with the split/bonus re-adjustment check
+  membership [--full]      point-in-time F&O list per expiry cycle from NSE bhavcopies; --full also downloads
+                           daily candles of former members that Fyers still lists
   quality                  data-quality report (experiments refuse to run while it is FAIL)
   register --template T    freeze a baseline experiment (or --file spec.json); commit research/swing/ before running
   run ID                   research period only
@@ -14,7 +16,7 @@ from __future__ import annotations
 
 import json
 
-ACTIONS = ("sync-universe", "download", "topup", "quality", "register", "run", "holdout", "list", "signals")
+ACTIONS = ("sync-universe", "download", "topup", "membership", "quality", "register", "run", "holdout", "list", "signals")
 
 
 def add_arguments(p) -> None:
@@ -42,6 +44,17 @@ def run(args) -> int:
     elif a == "topup":
         from .download import topup
         out = topup(symbols)
+    elif a == "membership":
+        from . import membership
+        from ..db import postgres as pg
+        out = membership.sync()
+        if args.full:
+            out["ex_members"] = membership.download_ex_members()
+        with pg.connect() as conn:
+            ex = membership.ex_members(conn)
+            out["former_members_on_fyers"] = len(ex["listed"])
+            out["former_members_not_on_fyers"] = {s: [str(a), str(b), n] for s, (a, b, n) in ex["unlisted"].items()}
+            out["coverage_by_year"] = membership.coverage(conn)
     elif a == "quality":
         from . import panel, quality
         rep = quality.report(panel.load())

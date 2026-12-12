@@ -12,15 +12,18 @@ holding no longer than the monthly expiry?** "No edge" is an acceptable answer. 
 | Universe | Fyers `NSE_FO` master, stock futures (type 13) → `fo_universe` | 218 stocks (Dec 2026). Synced every morning; `first_seen` / `last_seen` start the point-in-time record. |
 | Daily candles | Fyers history through the existing collector (`historical.backfill_series`) | From 1998-01-01 (Fyers Prime). Back-adjusted for splits and bonuses, not for dividends. |
 | Indices | NIFTY 50 (calendar + regime), NIFTY 500, BANK, VIX, 100, Midcap 100, 17 sector indices | Same collector. |
+| Point-in-time F&O list | NSE F&O bhavcopy (nsearchives.nseindia.com), one per expiry cycle from 2008 → `fo_membership` | Every stock with stock futures on the first session after each expiry; tickers mapped to today's through NSE's symbol-change list. New cycles load in the morning sync. `swing membership --full` also downloads daily candles (from 2007) for former members Fyers still lists. |
 | Top-up | EOD job (15:45) or `swing topup` | Re-fetches the last ~12 days first; if Fyers' prices for stored days changed (a new split/bonus re-based history), the stock is downloaded again in full. |
 
 No new data store: everything lives in `candles`. The panel cache `data/cache/swing_panel.npz` is rebuilt whenever
 the candles change.
 
 **Known biases, reported with every result**
-- *Survivorship*: today's F&O list is applied to all past years. Stocks dropped from F&O or delisted are missing,
-  and today's members appear before they were eligible. This flatters long trend strategies, most in early years.
-  Because the F&O equal-weight benchmark has the same bias, **beating it** is the cleaner test.
+- *Survivorship*: with `strategy.universe = "current"` (SW-0001..0010) today's F&O list is applied to all past
+  years: stocks dropped from F&O are missing and today's members appear before they were eligible. With
+  `"pit"` only the stocks in F&O in each cycle are candidates, and liquidity ranks, breadth and the benchmarks use
+  the same list (`panel_pit` cache). What remains: former members Fyers cannot serve (delisted or merged, e.g. HDFC,
+  DHFL) have no prices; `swing membership` lists them with their coverage by year.
 - *Spreads* are estimated from daily candles (Abdi-Ranaldo), not measured; costs are shown at 1×, 0.75×, 0.5× and 0.25×.
 - *Option buying is not simulated*: an option's P&L needs its own premiums (IV, decay). The signal is tested on
   the stock (futures / delivery); options need Fyers' expired-contract data as a separate study.
@@ -102,6 +105,7 @@ Delivery volume, open interest and sector membership are not available from Fyer
 
 ```powershell
 python -m marketdata swing sync-universe        # F&O list
+python -m marketdata swing membership --full    # point-in-time F&O list + former members' candles
 python -m marketdata swing download --full      # first download, daily from 1998 (set FYERS_HISTORY_INTERVAL=0.15 on Prime)
 python -m marketdata swing quality              # data-quality report (gate)
 python -m marketdata swing register --template trend-rule

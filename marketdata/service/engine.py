@@ -266,7 +266,15 @@ class Engine:
                 if not swing_universe.stocks(conn, active_only=False):
                     return ""
             r = swing_universe.sync()
-            return f"; F&O universe {r['stocks']} stocks"
+            msg = f"; F&O universe {r['stocks']} stocks"
+            from ..swing import membership
+            with pg.connect() as conn:
+                started = conn.execute("SELECT count(*) FROM fo_membership").fetchone()[0] > 0
+            if started:                                   # new expiry cycles only (one NSE file a month)
+                m = membership.sync()
+                if m["cycles_loaded"]:
+                    msg += f"; F&O membership +{m['cycles_loaded']} cycle(s)"
+            return msg
         except Exception as exc:
             log.warning("Swing Lab universe sync failed: %s", exc)
             return f"; F&O universe sync failed: {exc}"

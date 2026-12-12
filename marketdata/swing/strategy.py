@@ -50,6 +50,7 @@ DEFAULTS = {
     "min_liq_rank": 0.25,
     "min_history": 260,
     "seed": 7,
+    "universe": "current",        # "current" = today's F&O list for all history | "pit" = the list as it was
 }
 SETUP_CODES = {"breakout": 1, "pullback": 2, "rotation": 3}
 SETUP_NAMES = {v: k for k, v in SETUP_CODES.items()}
@@ -63,9 +64,12 @@ def merged(spec: dict | None) -> dict:
 
 def eligible(F: Features, c: np.ndarray, s: dict) -> np.ndarray:
     with np.errstate(invalid="ignore"):
-        return ((c >= s["min_price"]) & (F["tv_avg20"] >= s["min_tv_cr"] * 1e7) &
-                (F["liq_rank"] >= s["min_liq_rank"]) &
-                (F["history"] >= s["min_history"]) & np.isfinite(F["atr14"]) & np.isfinite(F["ema200"]))
+        el = ((c >= s["min_price"]) & (F["tv_avg20"] >= s["min_tv_cr"] * 1e7) &
+              (F["liq_rank"] >= s["min_liq_rank"]) &
+              (F["history"] >= s["min_history"]) & np.isfinite(F["atr14"]) & np.isfinite(F["ema200"]))
+    if "member" in F.f:
+        el &= F.f["member"]
+    return el
 
 
 def candidates(F: Features, c: np.ndarray, spec: dict | None = None, cal=None) -> dict:

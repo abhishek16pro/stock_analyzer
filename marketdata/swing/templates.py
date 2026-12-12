@@ -96,4 +96,20 @@ BASELINES = {
         "portfolio": {"max_positions": 10, "max_position_pct": 10.0, "risk_pct": 1.5, "cash_yield_pct_year": 6.0},
         "costs": {"vehicle": "cash"},
     },
+    "rotation-momentum-delivery-pit": {
+        "name": "Momentum rotation in delivery, POINT-IN-TIME F&O universe (survivorship check of SW-0010)",
+        "hypothesis": ("ONE change vs rotation-momentum-delivery (SW-0010): candidates are only the stocks that were "
+                       "in F&O in each expiry cycle (NSE bhavcopies; renames followed; former members with Fyers "
+                       "history included), not today's list applied to the past. Ranks, breadth and the benchmarks use "
+                       "the same point-in-time list. Expected: lower returns than SW-0010 (survivorship and "
+                       "look-ahead inclusion removed). The idea passes this check if it still has a positive net per "
+                       "trade with clustered t >= 2 and a Sharpe above the point-in-time equal-weight universe. Its "
+                       "holdout period was already seen through SW-0010, so it is not a fresh test. "
+                       + COMMON_CRITERIA_NOTE),
+        "strategy": {"setups": ["rotation"], "sides": ["long"], "ranker": "momentum", "regime_long": [0, 1, 2, 3, 4],
+                     "universe": "pit"},
+        "exits": {"stop_atr": 3.0, "trail_atr": None, "min_sessions_to_expiry": 5, "rotation_retain": True},
+        "portfolio": {"max_positions": 10, "max_position_pct": 10.0, "risk_pct": 1.5, "cash_yield_pct_year": 6.0},
+        "costs": {"vehicle": "cash"},
+    },
 }

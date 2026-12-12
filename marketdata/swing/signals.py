@@ -19,7 +19,7 @@ from .simulate import EXIT_DEFAULTS, PORTFOLIO_DEFAULTS
 def next_session(exp_id: str, capital: float | None = None, top: int = 20) -> dict:
     e = registry.detail(exp_id)
     spec = e["spec"]
-    P, F, cal = registry.data()
+    P, F, cal = registry.data(spec["strategy"].get("universe", "current"))
     s = P.T - 1
     st = spec["strategy"]
     cands = strategy.candidates(F, P.c, st, cal)
