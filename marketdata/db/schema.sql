@@ -250,3 +250,60 @@ CREATE TABLE IF NOT EXISTS orb2_sector_results (
     validation     JSONB  NOT NULL,               -- {setup: {symbol: {full|optimisation|verification: stats}}}
     PRIMARY KEY (study_id, primary_symbol)
 );
+
+-- Swing Lab (marketdata/swing): F&O stock universe and pre-registered swing experiments.
+-- Underlyings of NSE stock futures, from the Fyers NSE_FO master. first_seen / last_seen build a point-in-time
+-- membership history from the first sync onward (Fyers serves only today's list).
+CREATE TABLE IF NOT EXISTS fo_universe (
+    symbol     TEXT    PRIMARY KEY,           -- NSE:SBIN-EQ
+    root       TEXT    NOT NULL,              -- SBIN
+    lot_size   INTEGER,
+    first_seen DATE    NOT NULL,
+    last_seen  DATE    NOT NULL,
+    active     BOOLEAN NOT NULL DEFAULT TRUE
+);
+-- Experiments are insert-only: the spec is frozen when registered (before it runs); results are written once.
+CREATE TABLE IF NOT EXISTS swing_experiments (
+    id             TEXT        PRIMARY KEY,   -- SW-0001
+    created_at     TIMESTAMPTZ NOT NULL DEFAULT now(),
+    name           TEXT        NOT NULL,
+    hypothesis     TEXT        NOT NULL,
+    spec           JSONB       NOT NULL,      -- full pre-registration (strategy, costs, periods, pass/fail)
+    spec_hash      TEXT        NOT NULL,
+    code_version   TEXT,
+    status         TEXT        NOT NULL DEFAULT 'registered',   -- registered | running | done | error
+    started_at     TIMESTAMPTZ,
+    finished_at    TIMESTAMPTZ,
+    error          TEXT,
+    summary        JSONB,                     -- headline numbers (research period)
+    report         JSONB,                     -- full report (research period)
+    holdout_report JSONB,                     -- written once, only by an explicit holdout scoring
+    holdout_at     TIMESTAMPTZ
+);
+CREATE TABLE IF NOT EXISTS swing_trades (
+    exp_id     TEXT    NOT NULL REFERENCES swing_experiments (id) ON DELETE CASCADE,
+    period     TEXT    NOT NULL,              -- research | holdout
+    seq        INTEGER NOT NULL,
+    symbol     TEXT    NOT NULL,
+    side       SMALLINT NOT NULL,
+    setup      TEXT    NOT NULL,
+    signal_day DATE    NOT NULL,
+    entry_day  DATE    NOT NULL,
+    exit_day   DATE    NOT NULL,
+    expiry     DATE    NOT NULL,              -- the monthly expiry the trade had to finish before
+    entry      DOUBLE PRECISION NOT NULL,
+    exit       DOUBLE PRECISION NOT NULL,
+    stop       DOUBLE PRECISION NOT NULL,
+    qty        INTEGER NOT NULL,
+    reason     TEXT    NOT NULL,
+    gross_pct  DOUBLE PRECISION NOT NULL,
+    cost_pct   DOUBLE PRECISION NOT NULL,
+    net_pct    DOUBLE PRECISION NOT NULL,
+    net_rs     DOUBLE PRECISION NOT NULL,
+    r_mult     DOUBLE PRECISION NOT NULL,
+    mfe_pct    DOUBLE PRECISION,
+    mae_pct    DOUBLE PRECISION,
+    regime     TEXT,
+    score      DOUBLE PRECISION,
+    PRIMARY KEY (exp_id, period, seq)
+);

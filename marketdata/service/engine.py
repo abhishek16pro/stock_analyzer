@@ -232,6 +232,7 @@ class Engine:
                 msg = (f"{res['instruments']} NSE instruments, "
                        + (f"{res['mcx']} MCX futures" if "mcx" in res else f"MCX failed: {res.get('mcx_error')}")
                        + (f"; {n} commodities queued for top-up" if n else ""))
+                msg += self._swing_sync()
             elif kind == "catchup":
                 with pg.connect() as conn:
                     n = subs.queue_backfill(conn, None, False, "downloaded")
@@ -243,7 +244,7 @@ class Engine:
                     subs.set_setting(conn, "last_eod", now_ist().date().isoformat())
                 self._backfill_reference()
                 self._verify_after_drain = True
-                msg = f"queued {n} downloaded stocks; verify runs when done"
+                msg = f"queued {n} downloaded stocks; verify runs when done" + self._swing_topup()
             elif kind == "verify":
                 msg = self._verify(int(params.get("spot_check", 2)), not params.get("no_api"))
             else:
@@ -256,6 +257,34 @@ class Engine:
             log.error("Task %s failed: %s", kind, exc)
         finally:
             self.current = None
+
+    def _swing_sync(self) -> str:
+        """Swing Lab F&O list (best effort: must not fail the symbol sync)."""
+        try:
+            from ..swing import universe as swing_universe
+            with pg.connect() as conn:
+                if not swing_universe.stocks(conn, active_only=False):
+                    return ""
+            r = swing_universe.sync()
+            return f"; F&O universe {r['stocks']} stocks"
+        except Exception as exc:
+            log.warning("Swing Lab universe sync failed: %s", exc)
+            return f"; F&O universe sync failed: {exc}"
+
+    def _swing_topup(self) -> str:
+        """Swing Lab daily candles (only once the Swing Lab data was downloaded)."""
+        try:
+            from ..swing import download as swing_download
+            from ..swing import universe as swing_universe
+            with pg.connect() as conn:
+                if not swing_universe.stocks(conn):
+                    return ""
+            r = swing_download.topup(fetcher=self._fetcher_for_today())
+            extra = f", re-downloaded after split/bonus: {', '.join(r['readjusted'])}" if r["readjusted"] else ""
+            return f"; Swing Lab daily top-up: {r['symbols']} symbols, {len(r['errors'])} errors{extra}"
+        except Exception as exc:
+            log.warning("Swing Lab top-up failed: %s", exc)
+            return f"; Swing Lab top-up failed: {exc}"
 
     def _backfill_reference(self) -> None:
         """Keep the calendar reference symbol's daily series current (used by verify)."""
