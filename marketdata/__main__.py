@@ -11,6 +11,7 @@
   backtest   run one ORB backtest on a universe (default NIFTY 50)
   sweep      optimise ORB parameters over a grid, in-sample / out-of-sample
   orb2       ORB v2 study: optimise every stock separately (walk-forward + last-3-month verification)
+  swing      Swing Lab: F&O universe, daily data, quality report, pre-registered experiments
 
 The stocks to collect are the active rows of the `subscriptions` table (chosen in the UI).
 --symbols overrides that for one-off CLI runs.
@@ -322,7 +323,17 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--verify-months", type=int, default=3, help="held-out verification months (default 3)")
     s.add_argument("--name")
     s.set_defaults(func=cmd_orb2)
+
+    from .swing import cli as swing_cli
+    s = sub.add_parser("swing", help="Swing Lab (F&O stocks, multi-day trend trades before expiry)")
+    swing_cli.add_arguments(s)
+    s.set_defaults(func=cmd_swing)
     return p
+
+
+def cmd_swing(args) -> int:
+    from .swing import cli
+    return cli.run(args)
 
 
 def main(argv: list[str] | None = None) -> int:

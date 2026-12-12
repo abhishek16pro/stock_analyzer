@@ -5,3 +5,4 @@ reports/
 .venv/
 __pycache__/
 *.pyc
+data/cache/swing_panel.npz
