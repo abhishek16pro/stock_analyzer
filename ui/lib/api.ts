@@ -22,7 +22,8 @@ export type BackfillScope = "all" | "downloaded" | "missing";
 export interface Status {
   now: string;
   market: { open: boolean };
-  login: { logged_in: boolean; name?: string | null; fy_id?: string | null; created_at?: string };
+  login: { logged_in: boolean; name?: string | null; fy_id?: string | null; created_at?: string;
+           error?: string; retry_at?: string | null };
   services: { postgres: { ok: boolean; error?: string }; redis: { ok: boolean; error?: string } };
   worker?: {
     current: { kind: string; target: string; started_at: string; detail: Record<string, unknown> } | null;

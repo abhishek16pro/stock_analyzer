@@ -19,7 +19,8 @@ from fyers_apiv3.FyersWebsocket import data_ws
 
 from . import redis_keys as K
 from .auth import get_access_token
-from .config import IST, LOG_DIR, REDIS_URL, fyers_credentials
+from .config import IST, LOG_DIR, REDIS_URL
+from .credentials import fyers_credentials
 
 log = logging.getLogger(__name__)
 

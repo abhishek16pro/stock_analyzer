@@ -24,7 +24,8 @@ import pyotp
 import requests
 from fyers_apiv3 import fyersModel
 
-from .config import IST, LOG_DIR, TOKEN_FILE, FyersCredentials, fyers_credentials
+from .config import IST, LOG_DIR, TOKEN_FILE, FyersCredentials
+from .credentials import fyers_credentials
 
 log = logging.getLogger(__name__)
 
@@ -45,6 +46,9 @@ def _post(session: requests.Session, url: str, payload: dict, step: str, headers
         resp = session.post(url, json=payload, headers=headers, timeout=20, allow_redirects=False)
     except requests.RequestException as exc:
         raise FyersLoginError(f"{step}: network error: {exc}") from exc
+    if resp.status_code == 429:
+        raise FyersLoginError(f"{step}: Fyers is rate-limiting this machine's IP (HTTP 429, too many login "
+                              "attempts). It clears on its own if no login is tried for a while.")
     try:
         data = resp.json()
     except ValueError:
@@ -160,15 +164,45 @@ def _save_cached(creds: FyersCredentials, token: str, prof: dict | None = None) 
 
 def token_info() -> dict:
     """Cached-token metadata without the token itself (for the UI)."""
+    backoff = _backoff_info()
     try:
         data = json.loads(TOKEN_FILE.read_text(encoding="utf-8"))
     except (OSError, ValueError):
-        return {"logged_in": False}
+        return {"logged_in": False, **backoff}
     return {
         "logged_in": data.get("date") == datetime.now(IST).date().isoformat(),
         "date": data.get("date"), "created_at": data.get("created_at"),
-        "name": data.get("name"), "fy_id": data.get("fy_id"),
+        "name": data.get("name"), "fy_id": data.get("fy_id"), **backoff,
     }
+
+
+# ---------------------------------------------------------------- failed-login backoff
+# Every Fyers call path (each queued download, the stream manager, token-expiry re-login)
+# can trigger a login. Without a pause after a failure they retry back to back, Fyers
+# answers HTTP 429 and blocks the IP, and repeated wrong PIN/TOTP attempts can lock the
+# account. After a failure, automatic logins wait; a manual login always goes through.
+
+FAIL_COOLDOWN_SEC = 15 * 60
+RATE_LIMIT_COOLDOWN_SEC = 30 * 60
+MAX_COOLDOWN_SEC = 2 * 60 * 60
+_backoff = {"until": 0.0, "failures": 0, "error": None}
+
+
+def _note_failure(exc: Exception) -> None:
+    _backoff["failures"] += 1
+    base = RATE_LIMIT_COOLDOWN_SEC if "HTTP 429" in str(exc) else FAIL_COOLDOWN_SEC
+    wait = min(base * 2 ** (_backoff["failures"] - 1), MAX_COOLDOWN_SEC)
+    _backoff.update(until=time.time() + wait, error=str(exc))
+    log.error("Fyers login failed: %s. Automatic logins paused for %d min.", exc, wait // 60)
+
+
+def _backoff_info() -> dict:
+    if not _backoff["error"]:
+        return {}
+    until = _backoff["until"]
+    return {"error": _backoff["error"],
+            "retry_at": datetime.fromtimestamp(until, IST).isoformat(timespec="seconds")
+            if until > time.time() else None}
 
 
 def _client(creds: FyersCredentials, token: str) -> fyersModel.FyersModel:
@@ -188,22 +222,32 @@ def _token_works(creds: FyersCredentials, token: str) -> dict | None:
 _LOGIN_LOCK = threading.Lock()   # the service logs in from several threads
 
 
-def get_access_token(force: bool = False, creds: FyersCredentials | None = None) -> str:
+def get_access_token(force: bool = False, creds: FyersCredentials | None = None, manual: bool = False) -> str:
+    """`manual` = the user asked for this login (button / CLI): it ignores the failed-login pause."""
     with _LOGIN_LOCK:
-        return _get_access_token(force, creds)
+        return _get_access_token(force, creds, manual)
 
 
-def _get_access_token(force: bool, creds: FyersCredentials | None) -> str:
+def _get_access_token(force: bool, creds: FyersCredentials | None, manual: bool) -> str:
     creds = creds or fyers_credentials()
     if not force:
         cached = _load_cached(creds)
         if cached and _token_works(creds, cached):
             log.debug("Using cached Fyers token")
             return cached
-    token = login(creds)
-    prof = _token_works(creds, token)
-    if not prof:
-        raise FyersLoginError("Fresh token was rejected by the profile endpoint")
+    if not manual and time.time() < _backoff["until"]:
+        at = datetime.fromtimestamp(_backoff["until"], IST).strftime("%H:%M")
+        raise FyersLoginError(f"{_backoff['error']} (automatic login paused until {at} IST; "
+                              "use Login again to retry now)")
+    try:
+        token = login(creds)
+        prof = _token_works(creds, token)
+        if not prof:
+            raise FyersLoginError("Fresh token was rejected by the profile endpoint")
+    except Exception as exc:
+        _note_failure(exc)
+        raise
+    _backoff.update(until=0.0, failures=0, error=None)
     _save_cached(creds, token, prof)
     return token
 
@@ -216,5 +260,5 @@ def get_fyers(force_login: bool = False) -> fyersModel.FyersModel:
 
 def profile(force_login: bool = False) -> dict:
     creds = fyers_credentials()
-    token = get_access_token(force=force_login, creds=creds)
+    token = get_access_token(force=force_login, creds=creds, manual=True)   # used by the `login` CLI
     return _token_works(creds, token) or {}

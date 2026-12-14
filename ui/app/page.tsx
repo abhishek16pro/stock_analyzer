@@ -126,7 +126,14 @@ export default function Dashboard() {
           <div className="stat" style={{ fontSize: 18 }}>
             {status?.login.logged_in ? status.login.name || status.login.fy_id || "Logged in" : "Not logged in"}
           </div>
-          <div className="sub">{status?.login.created_at ? `token from ${hms(status.login.created_at)} today` : "Logs in automatically with TOTP when needed"}</div>
+          <div className="sub">
+            {status?.login.error && !status.login.logged_in ? (
+              <span className="err-text">
+                {status.login.error}
+                {status.login.retry_at ? ` Next automatic try ${hms(status.login.retry_at)}.` : ""}
+              </span>
+            ) : status?.login.created_at ? `token from ${hms(status.login.created_at)} today` : "Logs in automatically with TOTP when needed"}
+          </div>
           <div className="row" style={{ marginTop: 8 }}>
             <button onClick={() => act(() => post("/api/login", { force: true }), "Login queued")}>Login again</button>
           </div>

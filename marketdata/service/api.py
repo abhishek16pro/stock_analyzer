@@ -18,7 +18,8 @@ from .. import subscriptions as subs
 from ..auth import token_info
 from ..config import IST, LOG_DIR, POSTGRES_DSN, REDIS_URL, REPORT_DIR
 from ..db import postgres as pg
-from . import envfile, orb2_api, swing_api
+from .. import credentials
+from . import orb2_api, swing_api
 from .engine import Engine
 
 log = logging.getLogger(__name__)
@@ -320,7 +321,7 @@ def logs():
 
 @app.get("/api/config/credentials")
 def get_credentials():
-    return jsonify(fields=envfile.read_credentials())
+    return jsonify(fields=credentials.read_masked())
 
 
 @app.put("/api/config/credentials")
@@ -328,11 +329,10 @@ def put_credentials():
     updates = {k: str(v).strip() for k, v in _body().items() if str(v or "").strip()}
     if not updates:
         abort(400, description="Nothing to update")
-    if errors := envfile.validate(updates):
+    if errors := credentials.validate(updates):
         return jsonify(error="; ".join(errors)), 400
-    envfile.write_credentials(updates)
-    envfile.reload_env()
-    return jsonify(ok=True, fields=envfile.read_credentials())
+    credentials.save(updates)
+    return jsonify(ok=True, fields=credentials.read_masked())
 
 
 # --------------------------------------------------------------- server

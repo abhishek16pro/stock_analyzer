@@ -26,7 +26,7 @@ sudo npm install -g pm2
 
 ## 2. Copy the project to the server
 
-Copy the project folder and your `.env` to the server. Leave out `.venv`, `ui/node_modules`, `ui/.next`, `data` and `logs`, because they are rebuilt on the server.
+Copy the project folder and your `.env` (database and Redis addresses only) to the server. Leave out `.venv`, `ui/node_modules`, `ui/.next`, `data` and `logs`, because they are rebuilt on the server.
 
 ## 3. Start Postgres + Redis
 
@@ -45,7 +45,6 @@ python3.12 -m venv .venv
 source .venv/bin/activate
 pip install -e ".[binary]"
 python -m marketdata init-db
-python -m marketdata login        # should report a successful Fyers login
 deactivate
 ```
 
@@ -73,7 +72,8 @@ cd /path/to/engine/ui
 pm2 start node_modules/next/dist/bin/next --name engine-ui -- start -H 0.0.0.0 -p 9000
 ```
 
-Open `http://SERVER_IP:9000`.
+Open `http://SERVER_IP:9000`, go to **Settings**, enter the Fyers keys and click **Save & test login**.
+The keys are saved in Postgres (table `app_settings`), not in `.env`.
 
 ## 7. Start on reboot (one time only)
 
@@ -240,8 +240,9 @@ Use the same steps with these changes:
 
 | Problem | Fix |
 |---|---|
-| `login` fails with an OTP error | Server clock is off: run `sudo timedatectl set-ntp true`. Also check the `FYERS_*` values in `.env`. |
+| `login` fails with an OTP error | Server clock is off: run `sudo timedatectl set-ntp true`. Also check the keys on the Settings page. |
 | UI shows "Postgres unavailable" | Run `sudo docker compose ps` in the project folder. The containers must be *healthy*. |
+| `login` fails with HTTP 429 | Fyers is blocking the server's IP after too many login attempts. Run `pm2 stop engine-api`, wait 30–60 minutes, then try one login. The engine now pauses automatic logins after a failure. |
 | Port 5434 or 6380 already in use | Set `PG_PORT` / `REDIS_PORT` in `.env`, and change the port in `POSTGRES_DSN` / `REDIS_URL` to match. |
 | API calls return 403 | The backend site needs `proxy_set_header Host 127.0.0.1;`. POST/DELETE calls also need the header `X-Requested-With: marketdata-ui`. |
 | NIFTY 50 / NEXT 50 missing from the Universe list | niftyindices.com sometimes blocks cloud IPs. Choose the stocks with the custom picker instead. |

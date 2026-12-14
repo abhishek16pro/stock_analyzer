@@ -23,7 +23,7 @@ from .. import commodities
 from .. import instruments as instr
 from .. import subscriptions as subs
 from .. import verify
-from ..auth import get_access_token
+from ..auth import FyersLoginError, get_access_token
 from ..config import IST, load_settings
 from ..db import postgres as pg
 from ..historical import (MIN_REQUEST_INTERVAL, FyersApiError, HistoryFetcher, backfill_series, chunk_days,
@@ -220,7 +220,7 @@ class Engine:
                         "detail": params}
         try:
             if kind == "login":
-                get_access_token(force=bool(params.get("force")))
+                get_access_token(force=bool(params.get("force")), manual=True)
                 self._fetcher = None   # pick up the new token
                 msg = "logged in"
             elif kind == "sync":
@@ -307,6 +307,19 @@ class Engine:
         if not claimed:
             return False
         symbol, full = claimed
+        try:
+            self._fetcher_for_today()
+        except FyersLoginError as exc:
+            # No login means no download can succeed: put the stock back and pause the queue,
+            # instead of failing every queued stock (each with its own login attempt).
+            with pg.connect() as conn:
+                subs.reset_running(conn)
+            self.worker_error = f"Downloads paused, Fyers login failed: {exc}"
+            self.wake.wait(60)      # a Login again click (enqueue) wakes this early
+            self.wake.clear()
+            return True
+        if self.worker_error and self.worker_error.startswith("Downloads paused"):
+            self.worker_error = None
         started = time.time()
         self.current = {"kind": "backfill", "target": symbol, "started_at": now_ist().isoformat(timespec="seconds"),
                         "detail": {"full": full}}

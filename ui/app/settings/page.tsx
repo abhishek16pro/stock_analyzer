@@ -33,7 +33,7 @@ export default function SettingsPage() {
       if (Object.keys(changed).length) {
         await put("/api/config/credentials", changed);
         await load();
-        setMsg({ text: "Saved to .env. Today's cached token was cleared." });
+        setMsg({ text: "Saved to the database. Today's cached token was cleared." });
       } else {
         setMsg({ text: "Nothing changed." });
       }
@@ -54,7 +54,8 @@ export default function SettingsPage() {
         <div>
           <h1>Settings</h1>
           <p>
-            Fyers API credentials used for the automatic TOTP login. Stored in <code>.env</code> on this machine only.
+            Fyers API credentials used for the automatic TOTP login. Stored in this app&apos;s Postgres database
+            (table <code>app_settings</code>), not in <code>.env</code>.
           </p>
         </div>
       </div>

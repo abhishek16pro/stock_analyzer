@@ -6,7 +6,7 @@ The data layer for the Indian-equities backtesting tool:
 |---|---|---|
 | Historical candles (daily + intraday) | Fyers history API | PostgreSQL / TimescaleDB, table `candles` |
 | Realtime ticks + live 1-minute candles | Fyers data websocket | Redis (hashes, streams, pub/sub) |
-| Login | Fyers ID + PIN + TOTP, fully automated | `.tokens/fyers_token.json` (today's token) |
+| Login | Fyers ID + PIN + TOTP, fully automated | credentials: Postgres `app_settings` (entered on Settings); today's token: `.tokens/fyers_token.json` |
 
 ## How it fits together
 
@@ -29,7 +29,7 @@ Needs Python 3.11 or 3.12, Node 20+, and Docker Desktop.
 ```powershell
 py -3.12 -m venv .venv
 .\.venv\Scripts\python -m pip install -e .
-Copy-Item .env.example .env        # fill in Fyers credentials (or later on the UI's Settings page)
+Copy-Item .env.example .env        # database/Redis addresses only; Fyers keys go on the UI's Settings page
 docker compose up -d --wait        # Postgres on host port 5434, Redis on 6380
 cd ui; npm install; npm run build; cd ..
 ```
@@ -52,7 +52,7 @@ Then open <http://localhost:3000>:
 - **Dashboard**: only your subscribed stocks, with download progress, live prices, candle coverage, and the stream mode.
 - **Verify**: data-quality checks and their latest results.
 - **Logs**: the service log.
-- **Settings**: Fyers credentials.
+- **Settings**: Fyers credentials, saved in Postgres (`app_settings`), not in `.env`.
 
 Both servers listen on 127.0.0.1 only. The API also rejects non-localhost `Host` headers and any change that lacks the UI's custom header, which blocks cross-site requests.
 

@@ -1,4 +1,5 @@
-"""Central configuration: secrets come from .env, watchlists from config/symbols.yaml."""
+"""Central configuration: connection strings come from .env, collector settings from config/settings.yaml.
+Fyers credentials live in Postgres (see credentials.py), the stock list in the `subscriptions` table."""
 from __future__ import annotations
 
 import os
@@ -64,34 +65,6 @@ class FyersCredentials:
 
     def __repr__(self) -> str:  # never leak secrets into logs/tracebacks
         return f"FyersCredentials(client_id={self.client_id!r}, user_id={self.user_id!r})"
-
-
-# field -> accepted env var names (first non-empty wins)
-_ENV_NAMES = {
-    "client_id": ("FYERS_CLIENT_ID", "FYERS_APP_ID"),
-    "secret_key": ("FYERS_SECRET_KEY",),
-    "redirect_uri": ("FYERS_REDIRECT_URI",),
-    "user_id": ("FYERS_USER_ID", "FYERS_FY_ID"),
-    "pin": ("FYERS_PIN",),
-    "totp_secret": ("FYERS_TOTP_SECRET",),
-}
-
-
-def _env_first(names: tuple[str, ...]) -> str:
-    for name in names:
-        value = os.getenv(name, "").strip()
-        if value:
-            return value
-    return ""
-
-
-def fyers_credentials() -> FyersCredentials:
-    values = {field: _env_first(names) for field, names in _ENV_NAMES.items()}
-    missing = [" or ".join(_ENV_NAMES[f]) for f, v in values.items() if not v]
-    if missing:
-        raise ConfigError(f"Missing in .env: {', '.join(missing)} (see .env.example)")
-    values["totp_secret"] = values["totp_secret"].replace(" ", "").upper()
-    return FyersCredentials(**values)
 
 
 @dataclass
