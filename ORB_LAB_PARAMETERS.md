@@ -1,11 +1,10 @@
 # ORB Lab: parameters in simple terms
 
-ORB Lab tests **one strategy** on the **opening range** (the high and low of the first minutes after 09:15) and picks the best settings for **each stock on its own**. The strategy has two kinds of trade, and both use the **same opening range**:
+ORB Lab tests **one strategy** on the **opening range** (the high and low of the first minutes after 09:15) and picks the best settings for **each stock on its own**: the **opening range breakout**. When price breaks out of the range, you trade in the same direction.
 
-- **Breakout trade**: price breaks out of the range, and you trade in the same direction.
-- **Reversal trade**: the breakout fails (price comes back inside the range), and you trade the other way.
+**Reversal trades are off for now.** Their new rules will be added to this same strategy later, on the same opening range.
 
-During a day the strategy holds **one trade at a time**. Each trade is held until its stop-loss, target or the square-off. After it closes, the next signal (breakout or reversal) can trade, as long as the **one daily trade limit** and the **one entry deadline** allow it. Section 1 shows how a day plays out.
+During a day the strategy holds **one trade at a time**. Each trade is held until its stop-loss, target or the square-off. After it closes, a new breakout can trade, as long as the **daily trade limit** and the **entry deadline** allow it. Section 1 shows how a day plays out.
 
 All results are in **price points per share** and **R**, with no brokerage. ORB Lab also runs on **MCX gold and silver** futures: see [section 9](#9-commodities-mcx-gold-and-silver) for what changes there.
 
@@ -19,7 +18,7 @@ ORB Lab has two tabs:
 
 | Word | Meaning |
 |---|---|
-| **%** | **Every distance in ORB Lab is a percentage of price**: stop-loss, target, buffer, pullback, chase limit, partial profit and trailing stop. There is no ATR or points anywhere in the rules. Stop, target, partial and trailing are % of the **entry price** (trailing: of the best price reached). Distances around a level (buffer, pullback, retest, minimum run, failure depth, chase limit) are % of **that level's price**. Example: entry 1,000 with a 0.5% stop = stop at 995 (long) or 1,005 (short). |
+| **%** | **Every distance in ORB Lab is a percentage of price**: the stop-loss and the target are % of the **entry price**. There is no ATR or points anywhere in the rules. Example: entry 1,000 with a 0.5% stop = stop at 995 (long) or 1,005 (short). |
 | **R** | Your risk on one trade = the distance from entry to stop-loss. It is used only to **report** results: "+0.25 R per trade" means you make, on average, a quarter of what you risk. With a 0.5% stop and a 1% target, a target hit is +2R. |
 
 Times: the NSE market opens at 09:15; "minutes" means minutes after 09:15. Every trade still open at **15:15** is closed. On MCX the day runs 09:00–23:30 and trades close at **23:15** (section 9).
@@ -30,85 +29,42 @@ Times: the NSE market opens at 09:15; "minutes" means minutes after 09:15. Every
 
 For a range of 99.5–100.5 (mirror everything for a break below the range):
 
-1. **Breakout.** A candle closes above 100.5, so the strategy **buys** (a breakout trade). This happens only if breakout trades are on and the breakout filters pass.
-2. The trade is held until its **stop-loss, target or 15:15**. A close back inside the range while the trade is open changes nothing.
-3. **Reversal, hint 1 (stop-and-reverse).** If the breakout trade is **stopped out** and that candle closes **back inside the range**, the strategy **sells** at that close straight away. The stop-out itself is the proof that the breakout failed, so no other conditions apply.
-4. **Reversal, hint 2 (close back inside).** If no trade is open and a candle closes back inside the range after a breakout, the strategy **sells**, provided the reversal conditions (section 2.3) pass. This also covers:
-   - a breakout trade that already exited at its **target**;
-   - a breakout that was **not traded**, for example because it was skipped by the volume filter or breakout trades are off.
+1. **Breakout.** A 1-minute candle closes above 100.5, so the strategy **buys** at that close (a breakout trade). There are no other conditions. A wick above 100.5 that closes at or below it is not a breakout. Below the low: **sell**. A breakout is not traded only when a trade is already open, the day's trade limit is used up, or it is past the entry deadline.
+2. The trade is held until its **stop-loss, target or 15:15**, whichever comes first. A close back inside the range while the trade is open changes nothing.
+3. **Next trade.** After the trade closes, a new trade needs a new breakout: a candle closing above the high (or below the low) after having closed at or inside it. A close back inside the range is **not** traded (no reversal trades for now).
+4. **Other side.** If price closes below the range **low**, that is a short breakout trade.
+5. **Limits.** **Max trades per day** and **no new trades after** apply to every trade.
 
-   If the conditions fail, the breakout stays "live" and a later close back inside can still qualify.
-5. **Other side.** If price falls through the range **low**, that is a new **breakout** (a short breakout trade), not a reversal.
-6. **Limits.** The **max trades per day** and **no new trades after** settings count breakout and reversal trades together.
-
-Entries are at the candle's close (a wick breakout enters at the level). If a breakout and a reversal signal come on the same candle, the breakout is taken. Each breakout can give at most one reversal.
+Entries are at the candle's close. There is no partial booking, break-even stop, trailing stop or time exit.
 
 ---
 
 ## 2. Parameters
 
-### 2.1 Opening range and breakout (shared by both kinds of trade)
+### 2.1 Opening range
 
 | Parameter | Simple meaning | Values the optimiser tries |
 |---|---|---|
 | `or_min`: Opening range duration | How many minutes after 09:15 make up the range. 15 means the high and low of 09:15–09:30. | 5, 10, 15, 20, 30, 45, 60 min |
-| `trig`: Breakout trigger | **0 = close**: a 1-minute candle must *close* beyond the range. **1 = wick**: price only has to *touch* beyond it. | close, wick |
-| `buf_pct`: Buffer | Extra distance beyond the range high/low, in % of that price, before it counts as a breakout. Filters tiny pokes. | 0, 0.05 % |
 
 ### 2.2 Breakout trades
 
-| Parameter | Simple meaning | Values the optimiser tries |
-|---|---|---|
-| `brk`: Breakout trades | **1 = on**. **0 = off**: breakouts are only watched, for the reversal. | on, off |
-| `confirm`: Extra closes | Further candle closes beyond the level needed before entering (close trigger only). | 0, 1 |
-| `entry`: Entry condition | **0 = immediately** when the breakout happens. **1 = pullback**: wait for price to come back near the level, then enter when it closes beyond it again. | immediate, pullback |
-| `pb_tol_pct`: Pullback distance | For pullback entries: how close to the level (in %) price must come back. | fixed 0.05 % |
-| `pb_window`: Pullback wait | For pullback entries: how long to wait before giving up. | fixed 30 min |
-| `pb_inval_pct`: Pullback cancel | For pullback entries: cancel if price closes this % back inside the range. | fixed 0.2 % |
-| `vol_mult`: Volume filter | The breakout candle's volume must be at least this many times the opening range's average candle volume. 0 = no filter. A breakout skipped by this filter can still give a reversal. | 0 (off), 1.5x |
-| `max_dist_pct`: No chasing | Skip the trade if the entry would be more than this % beyond the level. 0 = no limit. | 0 (off), 0.2, 0.4 % |
-| `direction`: Direction | Breakout trades only: **0** = long and short, **1** = long only, **-1** = short only. Reversal trades can go either way. | both, long, short |
+No settings. A breakout trade is taken when a 1-minute candle **closes** beyond the range high (buy) or low (sell), at that close, in either direction. There is no buffer, volume filter, pullback entry, extra confirming closes, no-chasing limit or direction filter.
 
-### 2.3 Reversal trades
-
-| Parameter | Simple meaning | Values the optimiser tries |
-|---|---|---|
-| `rev`: Reversal trades | **1 = on** (both hints in section 1). **0 = off**. | on, off |
-| `min_move_pct`: Minimum run | How far (in % of the level) price must first travel beyond the level before a close back inside counts. 0 = any. | 0, 0.2 % |
-| `min_retests`: Retests needed | Separate returns to near the level before the close back inside. 0 = none needed. | 0, 1 |
-| `rt_tol_pct`: Retest distance | How close to the level (in %) price must come back to count as a retest. | fixed 0.05 % |
-| `fail_buf_pct`: Depth back inside | How far (in %) back inside the range the candle must close. | fixed 0 |
-| `reject`: Rejection candle | **0** = any close back inside. **1** = the candle must close against the breakout (a red candle after an upside breakout). **2** = it must also close in the far third of its own range (a strong rejection). | 0, 1 |
-| `rev_confirm`: Follow-through | **1** = enter one candle later, only if that candle closes further in the reversal direction. | 0, 1 |
-
-These conditions apply only to hint 2. Hint 1 (stop-and-reverse) needs only reversal trades on and the close back inside the range.
-
-### 2.4 Stop, target, limits (shared)
+### 2.3 Stop, target, limits
 
 | Parameter | Simple meaning | Values the optimiser tries |
 |---|---|---|
 | `sl_pct`: Stop-loss | Stop this % from the entry price. | 0.25, 0.4, 0.6, 0.8, 1, 1.5 % |
-| `tgt_pct`: Target | Profit target this % from the entry price. 0 = no target (exit by stop, trailing stop, time exit or 15:15). | 0.5, 0.75, 1, 1.5, 2, 3 %, none |
-| Trade management | What to do while a trade is open (section 3). | 6 options |
-| `last_entry`: Entry window | No new trades (breakout or reversal) after this time. | 11:15, 12:15, 13:30, 14:30 |
-| `max_trades`: Trades per day | Breakout and reversal trades together. A new signal is needed after each trade. | 1, 2, 3 |
+| `tgt_pct`: Target | Profit target this % from the entry price. | 0.5, 0.75, 1, 1.5, 2, 3 % |
+| `last_entry`: Entry window | No new trades after this time. | 11:15, 12:15, 13:30, 14:30 |
+| `max_trades`: Trades per day | One trade at a time; a new breakout is needed after each trade. | 1, 2, 3 |
 
 ---
 
-## 3. Trade management (every trade)
+## 3. Exits (every trade)
 
-One of these six is chosen:
-
-| Option | What it does |
-|---|---|
-| None | Hold until stop, target or 15:15. |
-| Partial at +0.5 % + break-even | At +0.5 % profit, book 50 % of the position (`part_pct` = 0.5, `part_frac` = 0.5) and move the stop to the entry price (`be` = 1), so the rest can't lose. |
-| Partial at +1 % + break-even | The same at +1 % profit. |
-| Trailing 0.5 % | Once the trade is +0.5 % in profit (`trail_after_pct`), the stop follows 0.5 % behind the best price reached (`trail_pct`). |
-| Trailing 1 % | The same with 1 % (starts at +1 % profit). |
-| Time exit | Close the trade after 60 minutes (`max_hold` = 60) if neither stop nor target was hit. |
-
-A partial level at or beyond the target is ignored. With a % stop the risk is always the same share of price, so the old "skip if risk is more than …" filter no longer exists.
+A trade is closed at the **first** of: its stop-loss, its target, or the square-off (15:15 NSE, 23:15 MCX). Nothing else closes it: no partial profit booking, no break-even stop, no trailing stop and no time exit.
 
 ---
 
@@ -125,14 +81,13 @@ A partial level at or beyond the target is ignored. With a % stop the risk is al
 
 ## 5. How the optimiser searches
 
-It works in 4 steps instead of trying every possible mix, which would take far too long:
+It works in 3 steps instead of trying every possible mix:
 
-1. **Opening range and breakout rules**: range length, breakout type, entry, buffer, volume filter (both kinds of trade on).
-2. **Which trades and reversal rules**: breakout + reversal, breakout only or reversal only, with the reversal conditions.
-3. **Stop % × target % × management**, on the best picks so far.
-4. **Filters and timing**: no-chasing, entry window, trades per day, breakout direction.
+1. **Opening range**: range length (and on MCX the range start).
+2. **Stop % × target %**, on the best picks so far.
+3. **Timing**: entry window and trades per day.
 
-A stock takes about 4 minutes (NSE) to optimise.
+A stock takes under a minute to optimise (about 25 seconds for 5 years of NSE data).
 
 Settings are ranked on **steady daily profit with low drawdown**, not on the single biggest profit. Each score is also averaged with neighbouring settings, so a lone lucky setting doesn't win.
 
@@ -178,7 +133,7 @@ The **regime filter** keeps only the regimes that were profitable in the optimis
 | Inconclusive | Fewer than 10 trades in the hidden months. |
 | No edge | Not profitable even in the optimisation period. |
 
-> With 1 year of data a stock has only about 10–100 verification trades (30–35 typical), so treat "promising" as "worth watching", not "proven".
+> With 1 year of data a stock has only about 10–100 verification trades (30–35 typical), so treat "promising" as "worth watching", not "proven". With a Fyers Prime plan the collector downloads 5 years of 1-minute data (see README), which gives the optimiser far more days to learn from.
 
 ---
 
@@ -191,58 +146,26 @@ Here **you** choose the values, and ORB Lab simply runs them. There is no search
 | Box | Meaning |
 |---|---|
 | Stock | The stock to test. Only stocks with downloaded 1-minute history are listed. |
-| Breakout trades / Reversal trades | Switch either kind of trade on or off (at least one must be on). |
 | From / To | Optional date range. Leave both empty to use **all** stored history. The days before *From* are still used as warm-up (a stock needs 14 earlier sessions before it trades), so the first days of your range trade normally. At least 5 sessions are needed. |
 | Risk per trade (₹) | Only for showing ₹ amounts: each trade risks this much. Points and R don't change. |
 | Reset to defaults | Puts every value back to the default shown below. |
 | Use these settings (in an Optimise report) | Copies that stock's optimised values into this form, so you can change a few and run again. |
 
-Some boxes are hidden until they matter. For example, the pullback boxes appear only when *Entry* is "after a pullback", and *Stop distance* appears only for stop methods that need a distance.
-
 ### 8.2 Strategy settings
 
 | Box on the form | What it means | Default | Allowed |
 |---|---|---|---|
-| **Opening range & breakout** | | | |
+| **Opening range** | | | |
 | Opening range starts at | When the range begins. Leave it at the market open (09:15 NSE, 09:00 MCX). On MCX you can start a later range, e.g. 18:30 when US markets open. | market open | open … square-off − 1 min |
-| Opening range (minutes) | Minutes from the range start that make the range, for both kinds of trade. 15 = high/low of 09:15–09:30. | 15 | 1–240 |
-| Breakout trigger | **candle close**: a 1-minute candle must close beyond the range. **wick**: price only has to touch beyond it. | candle close | close / wick |
-| Buffer beyond the range (%) | Extra distance past the range high/low, in % of that price, before it counts. 0 = none. | 0 | 0–5 |
-| **Breakout trades** | | | |
-| Breakout trades | on / off. Off = breakouts are only watched, for the reversal. | on | – |
-| Entry | **immediately** on the breakout, or **after a pullback** to the level, entering when price closes beyond it again. | immediately | – |
-| Extra confirming closes | Further closes beyond the level before entering. Shown only for *candle close* + *immediately*. | 0 | 0–10 |
-| Pullback boxes | How close to the level (%), how long to wait (minutes), cancel if back inside by (%). Shown for pullback entries. | 0.05 / 30 / 0.2 | – |
-| Volume filter (x OR average) | Breakout candle volume must be at least this many times the opening-range average. 0 = off. | 0 | 0–20 |
-| Don't chase beyond (%) | Skip the trade if the entry is more than this % past the level. 0 = no limit. | 0 | 0–20 |
-| Direction | long and short / long only / short only (breakout trades only). | long and short | – |
-| **Reversal trades** | | | |
-| Reversal trades | on / off. On = stop-and-reverse plus close back inside (section 1). | on | – |
-| Minimum run beyond the level (%) | How far price must first travel past the level before a close back inside counts. 0 = any. | 0 | 0–10 |
-| Retests needed | Returns to near the level needed before the close back inside. 0 = none. | 0 | 0–10 |
-| Retest: how close to the level (%) | How near the level price must come to count as a retest. | 0.05 | 0–5 |
-| Close back inside by (%) | How far back inside the range the candle must close. | 0 | 0–5 |
-| Rejection candle | any close back inside / closes against the breakout / strong rejection (far third). | any | – |
-| Wait for follow-through candle | yes = enter one candle later, only if it closes further in the reversal direction. | no | – |
+| Opening range (minutes) | Minutes from the range start that make the range. 15 = high/low of 09:15–09:30. A breakout is a 1-minute candle closing beyond this range (no settings). | 15 | 1–240 |
 | **Stop-loss & target** | | | |
 | Stop-loss (% from entry) | Entry 1,000 and 0.5% = stop 995 (long) / 1,005 (short). | 0.5 | 0.01–20 |
-| Target (% from entry) | 0 = no target. | 1 | 0–50 |
-| **Trade management** | See 8.4. | | |
-
-### 8.4 Management and timing (every trade)
-
-You can mix these freely. For example, a partial at +0.5 % **and** a trailing stop.
-
-| Box on the form | What it means | Default | Allowed |
-|---|---|---|---|
-| Book partial profit at (%) | Book part of the position once the trade is this % in profit. 0 = off. | 0 (off) | 0–50 |
-| Partial size | Share of the position booked there (0.5 = half). Shown when the partial is on. | 0.5 | 0.05–0.95 |
-| Stop to break-even after partial | **yes** = after the partial, move the stop to the entry price. | no | – |
-| Trailing stop (% behind best price) | Once active, the stop follows this % behind the best price reached. 0 = off. | 0 (off) | 0–20 |
-| Start trailing after (% profit) | The trailing stop starts once the trade is this % in profit. Shown when trailing is on. | 0.5 | 0–50 |
-| Time exit (minutes) | Close the trade after this many minutes if stop or target wasn't hit. 0 = off. | 0 (off) | 0–375 |
+| Target (% from entry) | Entry 1,000 and 1% = target 1,010 (long) / 990 (short). | 1 | 0.01–50 |
+| **Entry window** | | | |
 | No new trades after | Latest time a trade can be opened. Must be after the opening range ends, and no later than 15:14 (MCX 23:14). Open trades still close at 15:15 (MCX 23:15). | NSE: 13:30 · MCX: 21:00 | NSE 09:16–15:14 · MCX 09:01–23:14 |
-| Max trades per day | Breakout and reversal trades together, one at a time. A new signal is needed after each trade. | 2 | 1–20 |
+| Max trades per day | One trade at a time. A new breakout is needed after each trade. | 2 | 1–20 |
+
+Every trade exits at its stop-loss, its target or the square-off (section 3).
 
 ### 8.5 When the form refuses to run
 
@@ -252,9 +175,8 @@ You can mix these freely. For example, a partial at +0.5 % **and** a trailing st
 | "'No new trades after' must be later than the end of the opening range" | Example: a 60-minute range ends at 10:15, so the entry cut-off must be after 10:15. |
 | "The opening range must end before the … square-off" | The range start plus its length runs past 15:15 (MCX 23:15). Start earlier or use a shorter range. |
 | "only N sessions of 1-minute data in this period" | Widen the date range, or download more history for the stock. |
-| "Turn on breakout trades, reversal trades or both" | Both kinds of trade are off. |
 
-One quiet adjustment: with a **wick** trigger, *Extra confirming closes* is set to 0.
+
 
 ### 8.6 Reading the results
 
@@ -263,12 +185,12 @@ One quiet adjustment: with a **wick** trigger, *Extra confirming closes* is set 
 | Header line | Dates used, number of sessions, the stock's typical day range in %, and how long the run took. For commodities also the MCX day and the ₹ value of 1 point for one lot. |
 | Six tiles | Trades, win rate, net points, profit factor, expectancy (R per trade, with the 90 % range), and max drawdown. These are explained in section 7. |
 | Rules in words | Your settings written as plain trading rules, with each % also shown in points at the stock's average price. Check this to be sure the engine did what you meant. |
-| Statistics table | The full numbers from section 7 for the whole strategy, then for its breakout trades and its reversal trades separately. |
+| Statistics table | The full numbers from section 7. (Older runs with reversal trades also show breakout and reversal trades separately.) |
 | Equity chart | Running total of points per share, day by day. A steady climb is better than one big jump. |
 | By month | Each month's result. Many losing months mean the edge is not steady. |
 | By regime | The result in high-volatility, trending and sideways days (section 6). |
-| Trades | Every trade: day, **trade** (breakout or reversal; "after stop" = stop-and-reverse), the futures **contract** (commodities only), side, entry and exit time, entry, stop, target and exit prices, **reason** (stop, target, time = time exit, eod = closed at 15:15, or 23:15 on MCX), points, R, MFE/MAE, and regime. |
-| Trade chart (under the trades) | Click any trade row (in either tab) to draw that day's 1-minute candles with the **opening range box** (ORB high / low), the breakout trigger lines if you use a buffer, **entry** (triangle), **stop-loss** (red line, risk zone), **target** (green line, reward zone) and **exit** (dot, green = profit, red = loss). Other trades of that day are faded. The bullet list under the chart spells out the same numbers. *Prev / Next trade* steps through the list. |
+| Trades | Every trade: day, the futures **contract** (commodities only), side, entry and exit time, entry, stop, target and exit prices, **reason** (stop, target, eod = closed at 15:15, or 23:15 on MCX), points, R, MFE/MAE, and regime. |
+| Trade chart (under the trades) | Click any trade row (in either tab) to draw that day's 1-minute candles with the **opening range box** (ORB high / low), **entry** (triangle), **stop-loss** (red line, risk zone), **target** (green line, reward zone) and **exit** (dot, green = profit, red = loss). Other trades of that day are faded. The bullet list under the chart spells out the same numbers. *Prev / Next trade* steps through the list. |
 
 > **Careful:** if you picked your settings by looking at this same history (or copied them from Optimise), these results include the days the settings were tuned on, so they will look better than live trading. To test fairly, choose settings using an older date range, then run them with **From** set to the days after it.
 
@@ -294,7 +216,7 @@ A futures contract lives only about two months, so one contract never has a year
 | Trading day | 09:15–15:30 | 09:00–23:30 (23:55 in the Indian winter, when the US is off daylight saving) |
 | Open trades closed at | 15:15 | **23:15** |
 | Opening range starts at | 09:15 | 09:00, or a later range such as **18:30** (US session open) |
-| Default "No new trades after" | 12:15 breakout, 13:30 reversal | 21:00 |
+| Default "No new trades after" | 13:30 | 21:00 |
 | Points | per share | per price unit: ₹ per 10 g for gold, ₹ per kg for silver |
 | ORB v1 baseline in reports | yes | no (v1 only trades the NSE day) |
 
@@ -309,7 +231,7 @@ Everything in sections 1–3 is the same, except:
 | Opening range starts at | 09:00 and 18:30 (step 1) |
 | No new trades after | 12:00, 15:00, 18:00, 21:00, 23:00 |
 
-The day is almost 15 hours long, so an optimisation takes about **10 minutes** per commodity (1–2 minutes per stock).
+The day is almost 15 hours long, so an optimisation takes a few times longer per commodity than per stock.
 
 ### 9.4 Things to keep in mind
 

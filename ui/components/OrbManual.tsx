@@ -1,7 +1,7 @@
 "use client";
 
-// ORB Lab "Backtest my settings": the user's own settings of the ORB strategy (breakout + reversal on one opening
-// range) on one stock, over all stored 1-minute data (or a date range). No optimisation and no hold-out period.
+// ORB Lab "Backtest my settings": the user's own settings of the ORB strategy (opening range breakout; reversal
+// trades to be re-added) on one stock, over all stored 1-minute data (or a date range). No optimisation and no hold-out period.
 // Points and R, no brokerage.
 
 import { useEffect, useMemo, useRef, useState } from "react";
@@ -121,7 +121,7 @@ export default function OrbManual({ stocks, preset, defaultRisk }: {
   }
 
   const v = values?.[STRATEGY];
-  const canRun = !!symbol && !!v && (Number(v.brk) > 0 || Number(v.rev) > 0) && !busy;
+  const canRun = !!symbol && !!v && !busy;
 
   return (
     <div className="bt">
@@ -157,9 +157,9 @@ export default function OrbManual({ stocks, preset, defaultRisk }: {
         {(!schema || !values) && <fieldset><div className="sub">Loading {sk} settings…</div></fieldset>}
         {schema && values && (
           <fieldset>
-            <legend>ORB strategy: breakout + reversal</legend>
-            <div className="sub">One opening range for both. Each trade is held to its stop, target or the square-off; then the next
-              signal (breakout or reversal) can trade, within one daily limit.</div>
+            <legend>ORB strategy: opening range breakout</legend>
+            <div className="sub">A 1-minute candle closing above the range high buys, below the range low sells, at that close. Each
+              trade is held to its stop, target or the square-off; then a new breakout can trade, within the daily limit.</div>
             {schema[STRATEGY].groups.map((g) => (
               <div key={g.group}>
                 <div className="sub" style={{ fontWeight: 600, margin: "10px 0 2px" }}>{g.group}</div>
@@ -181,7 +181,6 @@ export default function OrbManual({ stocks, preset, defaultRisk }: {
               {busy ? "Running…" : `Run backtest${symbol ? ` · ${shortTicker(symbol)}` : ""}`}
             </button>
           </div>
-          {v && !(Number(v.brk) > 0 || Number(v.rev) > 0) && <div className="sub err-text">Turn on breakout trades, reversal trades or both.</div>}
           {err && <div className="err-text" style={{ marginTop: 6 }}>{err}</div>}
           <div className="sub">Settings shown in blue differ from the defaults. Hover a setting for its explanation; full guide in ORB_LAB_PARAMETERS.md.</div>
         </fieldset>
@@ -290,7 +289,7 @@ export function ManualResults({ res, view, setView, title, note }: {
   const d = res.data;
   const sq = d.session?.square_off ?? "15:15";
   const hasContract = r.trades.some((t) => t.contract);
-  const showLeg = view === "combined" || view === "orb";  // breakout / reversal trades inside one run
+  const showLeg = view === "combined" || r.trades.some((t) => t.setup === "reversal");  // breakout / reversal trades inside one run
   const cols = 15 + (showLeg ? 1 : 0) + (hasContract ? 1 : 0);
   const [page, setPage] = useState(0);
   const [sel, setSel] = useState(0);                  // index into r.trades of the trade drawn below the table

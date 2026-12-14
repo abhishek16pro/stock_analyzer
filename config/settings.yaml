@@ -4,7 +4,8 @@
 historical:
   # resolution -> where a stock's first download starts; later downloads are incremental.
   # Values: "max" (as far back as Fyers serves), a date ("2023-01-01"), or a lookback ("18m", "90d").
-  # Fyers depth (probed 2026-12-09): intraday = exactly the last 365 days; daily ~5 years.
+  # "max" for intraday = the last FYERS_INTRADAY_HISTORY_DAYS days (.env; default 1826 = 5 years, Prime plan).
+  # Fyers depth: Standard = exactly the last 365 days intraday; Prime = back to 2018+; daily ~5 years.
   # Fyers resolutions: D, 1, 2, 3, 5, 10, 15, 20, 30, 45, 60, 120, 180, 240
   # Only 1-minute candles are stored (other timeframes can be built from them).
   # To also store daily candles, add:   D: "max"

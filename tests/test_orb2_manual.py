@@ -21,12 +21,12 @@ class SchemaTests(unittest.TestCase):
 
 class CleanTests(unittest.TestCase):
     def test_values_are_applied(self):
-        c = manual.clean("orb", {"or_min": 30, "sl_pct": 0.75, "tgt_pct": 1.5, "last_entry": "14:00", "direction": -1})
-        self.assertEqual((c["or_min"], c["sl_pct"], c["tgt_pct"], c["direction"]), (30, 0.75, 1.5, -1))
+        c = manual.clean("orb", {"or_min": 30, "sl_pct": 0.75, "tgt_pct": 1.5, "last_entry": "14:00", "max_trades": 3})
+        self.assertEqual((c["or_min"], c["sl_pct"], c["tgt_pct"], c["max_trades"]), (30, 0.75, 1.5, 3))
         self.assertEqual(c["last_entry"], data.minute_index("14:00"))
 
     def test_rejects_out_of_range_and_bad_choices(self):
-        for bad in ({"or_min": 0}, {"or_min": 241}, {"or_min": 2.5}, {"trig": 3}, {"tgt_pct": -1},
+        for bad in ({"or_min": 0}, {"or_min": 241}, {"or_min": 2.5}, {"max_trades": 0}, {"tgt_pct": 0},
                     {"sl_pct": 0}, {"sl_pct": 25}, {"last_entry": "15:20"}, {"last_entry": "nonsense"}):
             with self.assertRaises(ValueError, msg=bad):
                 manual.clean("orb", bad)
@@ -37,13 +37,14 @@ class CleanTests(unittest.TestCase):
                 for f in g["fields"]:
                     self.assertNotIn("ATR", f["label"] + f["help"] + str(f["unit"] or ""), f["key"])
 
-    def test_harmless_inputs_are_normalised(self):
-        self.assertEqual(manual.clean("orb", {"trig": 1, "confirm": 3})["confirm"], 0)
-
-    def test_needs_breakout_or_reversal(self):
-        with self.assertRaises(ValueError):
-            manual.clean("orb", {"brk": 0, "rev": 0})
-        self.assertEqual(manual.clean("orb", {"brk": 0})["rev"], 1)
+    def test_removed_breakout_and_exit_settings_are_ignored(self):
+        removed = {"brk": 0, "rev": 0, "trig": 1, "buf_pct": 0.1, "vol_mult": 2, "entry": 1, "confirm": 2,
+                   "max_dist_pct": 0.2, "direction": -1, "part_pct": 1, "be": 1, "trail_pct": 0.5, "max_hold": 60,
+                   "min_retests": 1, "min_move_pct": 0.2, "reject": 1, "rev_confirm": 1}
+        c = manual.clean("orb", removed)                         # old saved settings
+        self.assertFalse(set(removed) & set(c))
+        keys = {f["key"] for g in manual.fields_for("orb") for f in g["fields"]}
+        self.assertFalse(set(removed) & keys)
 
     def test_old_keys_are_ignored(self):
         c = manual.clean("orb", {"sl_type": 4, "sl_val": 12.5, "tgt_r": 3})

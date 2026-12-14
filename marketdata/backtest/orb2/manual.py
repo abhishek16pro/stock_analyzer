@@ -1,5 +1,5 @@
-"""ORB Lab "Backtest my settings": run the user's own settings of the ORB strategy (breakout + reversal on one
-opening range, unified.py) on a stock's history.
+"""ORB Lab "Backtest my settings": run the user's own settings of the ORB strategy (opening range breakout,
+unified.py; reversal trades to be re-added) on a stock's history.
 
 No optimisation and no hold-out period: one configuration, simulated over every stored session
 (or a chosen date range), with the same engine, fills and statistics as the optimiser. Points and R, no costs.
@@ -45,97 +45,41 @@ def _opts(d: dict) -> list[dict]:
     return [{"value": k, "label": v} for k, v in d.items()]
 
 
-# Every distance is a percentage of price (no ATR). Around a level: % of the level's price; stop, target,
-# partial and trailing: % of the entry (or best) price.
+# Every distance is a percentage of price (no ATR). Around a level: % of the level's price; stop and target: % of
+# the entry price.
 
 def _stop_target() -> list[dict]:
     return [
         {"group": "Stop-loss & target", "fields": [
             _f("sl_pct", "Stop-loss (% from entry)", "The stop is this % away from the entry price. Example: entry 1,000 and "
                "0.5% = stop at 995 for a long, 1,005 for a short.", lo=0.01, hi=20, step=0.05, unit="%"),
-            _f("tgt_pct", "Target (% from entry)", "Profit target this % away from the entry price. 0 = no target "
-               "(exit by stop, trailing, time exit or {sq}).", hi=50, step=0.05, unit="%"),
+            _f("tgt_pct", "Target (% from entry)", "Profit target this % away from the entry price. A trade exits at "
+               "the stop-loss, the target or {sq}, whichever comes first.", lo=0.01, hi=50, step=0.05, unit="%"),
         ]},
     ]
 
 
-# Parameters shared by both setups (management + timing)
-def _management() -> list[dict]:
+# Exits are only stop-loss, target or the square-off (no partial booking, break-even, trailing stop or time exit).
+def _timing() -> list[dict]:
     return [
-        _f("part_pct", "Book partial profit at (%)", "Book part of the position once the trade is this % in profit. 0 = off.",
-           hi=50, step=0.05, unit="%"),
-        _f("part_frac", "Partial size", "Fraction of the position booked at the partial level (0.5 = half).",
-           lo=0.05, hi=0.95, step=0.05, show={"part_pct": "positive"}),
-        _f("be", "Stop to break-even after partial", "After the partial is booked, move the stop to the entry price.",
-           kind="choice", options=_opts({0: "no", 1: "yes"}), show={"part_pct": "positive"}),
-        _f("trail_pct", "Trailing stop (% behind best price)", "Once active, the stop follows this % behind the best price "
-           "reached. 0 = off.", hi=20, step=0.05, unit="%"),
-        _f("trail_after_pct", "Start trailing after (% profit)", "The trailing stop starts once the trade is this % in profit.",
-           hi=50, step=0.05, unit="%", show={"trail_pct": "positive"}),
-        _f("max_hold", "Time exit (minutes)", "Close the trade after this many minutes if neither stop nor target was hit. 0 = off.",
-           kind="int", hi=375, step=1, unit="min"),
         _f("last_entry", "No new trades after", "Latest time a new trade can be opened. Open trades are still closed at {sq}.",
            kind="time"),
-        _f("max_trades", "Max trades per day", "Breakout and reversal trades together, one at a time. After a trade closes "
-           "a new signal is needed for the next one.",
+        _f("max_trades", "Max trades per day", "One trade at a time. After a trade closes a new breakout is needed for "
+           "the next one.",
            kind="int", lo=1, hi=20, step=1),
     ]
 
 
-_ON_OFF = _opts({1: "on", 0: "off"})
-
 ORB_FIELDS = [
-    {"group": "Opening range & breakout", "fields": [
+    {"group": "Opening range", "fields": [
         _f("or_start", "Opening range starts at", "Start of the opening range. {start} = the market open; on MCX a later "
            "range such as 18:30 (US session) is also possible.", kind="time"),
-        _f("or_min", "Opening range (minutes)", "Minutes from the range start that make the range, used by both breakout and "
-           "reversal trades. 15 = high/low of {start}-{start15}.", kind="int", lo=1, hi=240, step=1, unit="min"),
-        _f("trig", "Breakout trigger", "Close: a 1-minute candle must close beyond the range. Wick: price only has to trade beyond it.",
-           kind="choice", options=_opts({0: "candle close", 1: "wick (price touches)"})),
-        _f("buf_pct", "Buffer beyond the range (%)", "Extra distance beyond the range high/low, in % of that price, before it "
-           "counts as a breakout. 0 = none.", hi=5, step=0.01, unit="%"),
-    ]},
-    {"group": "Breakout trades", "fields": [
-        _f("brk", "Breakout trades", "Trade in the direction of the breakout. Off = breakouts are only watched, for the reversal.",
-           kind="choice", options=_ON_OFF),
-        _f("entry", "Entry", "Immediately on the breakout, or wait for a pullback to the level and enter when price closes beyond it again.",
-           kind="choice", options=_opts({0: "immediately", 1: "after a pullback"}), show={"brk": [1]}),
-        _f("confirm", "Extra confirming closes", "Further candle closes beyond the level needed before entering (close trigger, immediate entry).",
-           kind="int", hi=10, step=1, show={"brk": [1], "trig": [0], "entry": [0]}),
-        _f("pb_tol_pct", "Pullback: how close to the level (%)", "Price must come back to within this % of the level.",
-           hi=5, step=0.01, unit="%", show={"brk": [1], "entry": [1]}),
-        _f("pb_window", "Pullback: wait up to (minutes)", "Give up if no pullback happens within this time.",
-           kind="int", lo=1, hi=375, step=1, unit="min", show={"brk": [1], "entry": [1]}),
-        _f("pb_inval_pct", "Pullback: cancel if back inside by (%)", "Cancel the setup if price closes this % back inside the range.",
-           hi=10, step=0.01, unit="%", show={"brk": [1], "entry": [1]}),
-        _f("vol_mult", "Volume filter (x OR average)", "Breakout candle volume must be at least this many times the average "
-           "opening-range candle. 0 = off. A breakout skipped by this filter can still give a reversal.",
-           hi=20, step=0.1, unit="x", show={"brk": [1]}),
-        _f("max_dist_pct", "Don't chase beyond (%)", "Skip the trade if the entry is more than this % beyond the level. 0 = no limit.",
-           hi=20, step=0.05, unit="%", show={"brk": [1]}),
-        _f("direction", "Direction", "Which breakouts to trade (reversal trades can go either way).",
-           kind="choice", options=_opts({0: "long and short", 1: "long only", -1: "short only"}), show={"brk": [1]}),
-    ]},
-    {"group": "Reversal trades", "fields": [
-        _f("rev", "Reversal trades", "Trade against a failed breakout: (1) straight after a breakout trade is stopped out with "
-           "price back inside the range, at that candle's close; (2) when no trade is open and a candle closes back inside "
-           "the range after a breakout (conditions below).", kind="choice", options=_ON_OFF),
-        _f("min_move_pct", "Minimum run beyond the level (%)", "How far price must first travel past the level, in %, before a "
-           "close back inside counts. 0 = any.", hi=10, step=0.01, unit="%", show={"rev": [1]}),
-        _f("min_retests", "Retests needed", "Separate returns to near the level before the close back inside. 0 = none needed.",
-           kind="int", hi=10, step=1, show={"rev": [1]}),
-        _f("rt_tol_pct", "Retest: how close to the level (%)", "Price must come back to within this % of the level to count as a retest.",
-           hi=5, step=0.01, unit="%", show={"rev": [1]}),
-        _f("fail_buf_pct", "Close back inside by (%)", "How far back inside the range, in %, the candle must close.",
-           hi=5, step=0.01, unit="%", show={"rev": [1]}),
-        _f("reject", "Rejection candle", "Extra condition on the candle that closes back inside.", kind="choice",
-           options=_opts({0: "any close back inside", 1: "candle closes against the breakout",
-                          2: "strong rejection (closes in the far third)"}), show={"rev": [1]}),
-        _f("rev_confirm", "Wait for follow-through candle", "Enter one candle later, only if it closes further in the reversal direction.",
-           kind="choice", options=_opts({0: "no", 1: "yes"}), show={"rev": [1]}),
+        _f("or_min", "Opening range (minutes)", "Minutes from the range start that make the range. "
+           "15 = high/low of {start}-{start15}. A breakout = a 1-minute candle closing above "
+           "the range high (buy) or below the range low (sell).", kind="int", lo=1, hi=240, step=1, unit="min"),
     ]},
     *_stop_target(),
-    {"group": "Trade management", "fields": _management()},
+    {"group": "Entry window", "fields": _timing()},
 ]
 
 FIELDS = {"orb": ORB_FIELDS}
@@ -237,10 +181,6 @@ def clean(setup: str, raw: dict | None, session: Session = NSE) -> dict:
     elif cfg["last_entry"] <= cfg["or_start"] + cfg["or_min"]:
         errors.append("'No new trades after' must be later than the end of the opening range "
                       f"({session.time(int(cfg['or_start'] + cfg['or_min']))})")
-    if cfg["trig"] == 1:
-        cfg["confirm"] = 0.0  # extra confirming closes only apply to close breakouts
-    if not (cfg["brk"] or cfg["rev"]):
-        errors.append("Turn on breakout trades, reversal trades or both")
     if errors:
         raise ValueError("; ".join(errors))
     return cfg
@@ -372,7 +312,7 @@ def run(symbol: str, configs: dict[str, dict], risk_amount: float = 1000.0,
             "equity": _equity(t),
             "trades": _trades_out(t, name, ses),
         }
-        if t and "setup" in t:          # breakout vs reversal trades inside the strategy
+        if t and "setup" in t and len(un.LEGS) > 1:     # breakout vs reversal trades inside the strategy
             results[name]["by_setup"] = {leg: mt.summary(t, t["setup"] == leg, risk_amount) for leg in un.LEGS}
         if capital:
             from .sector import money

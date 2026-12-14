@@ -79,9 +79,11 @@ class Settings:
 
 
 _RELATIVE_MARGIN_DAYS = 3   # stay just inside the broker's lookback window
-# Fyers serves intraday candles (1, 5, 60-minute ...) for exactly the last 365 days (probed 2026-12-09:
-# today-365 works, today-366 returns -50). `max` in settings.yaml means "as far back as Fyers allows".
-INTRADAY_HISTORY_DAYS = 365
+# How far back intraday candles (1, 5, 60-minute ...) are downloaded. Fyers Standard serves exactly the last
+# 365 days (probed 2026-12-09: today-366 returns -50); Prime serves 1-minute data back to 2018 and further
+# (probed 2026-12-14). Default 5 years; set FYERS_INTRADAY_HISTORY_DAYS=365 in .env on a Standard plan
+# (ranges a plan doesn't serve are skipped anyway). `max` in settings.yaml means this many days.
+INTRADAY_HISTORY_DAYS = int(os.getenv("FYERS_INTRADAY_HISTORY_DAYS", "1826"))
 DAILY_MAX_LOOKBACK = "5y"
 
 

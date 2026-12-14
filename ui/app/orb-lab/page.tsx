@@ -52,8 +52,8 @@ export default function OrbLabPage() {
   const [tab, setTab] = useState<"optimise" | "manual" | "sector">("optimise");
   const [preset, setPreset] = useState<ManualPreset | null>(null);
   const loadSettings: UseSettings = (sym, setup, config, source) => {
-    if (setup !== "orb" || !("brk" in config)) { // studies from before breakout + reversal became one strategy
-      toast(`${source} optimised breakout and reversal separately; that no longer exists. Re-optimise ${shortTicker(sym)} for the single breakout + reversal strategy.`);
+    if (setup !== "orb") { // studies from before breakout + reversal became one strategy
+      toast(`${source} optimised breakout and reversal separately; that no longer exists. Re-optimise ${shortTicker(sym)} for the ORB strategy.`);
       return;
     }
     const values: Record<string, number | string> = { ...config };
@@ -113,8 +113,8 @@ export default function OrbLabPage() {
           <h1>ORB Lab · {tab === "optimise" ? "per-stock optimisation" : tab === "manual" ? "backtest my settings" : "sector lab"}</h1>
           <p>
             {tab === "optimise"
-              ? "Finds the best rules of the ORB strategy (breakout trades and failed-breakout reversal trades on one opening range) for each stock on its own, checks them with walk-forward tests, then measures them on the last months that the optimiser never saw."
-              : tab === "manual" ? "Run your own ORB strategy settings (breakout + reversal) on one stock over all its stored history (or a period you choose). No optimisation, no hold-out months."
+              ? "Finds the best rules of the ORB strategy (opening range breakout) for each stock on its own, checks them with walk-forward tests, then measures them on the last months that the optimiser never saw."
+              : tab === "manual" ? "Run your own ORB strategy settings on one stock over all its stored history (or a period you choose). No optimisation, no hold-out months."
                 : "Optimise every stock of a sector, then run each stock's settings unchanged on all the other stocks to find settings that hold up across the sector."}
             {tab === "sector" ? " Results are after brokerage, taxes and slippage." : " Results are in price points and R, with no brokerage."}
           </p>
@@ -180,7 +180,7 @@ export default function OrbLabPage() {
             </div>
             {m.busy && <div className="sub">Study #{m.busy} is running. One study runs at a time.</div>}
             <div className="sub">
-              About 3–4 minutes per stock, longer for a commodity (its day is 14½ hours). Each stock in an index study is
+              Under a minute per stock (about 25 s for 5 years of data), longer for a commodity (its day is 14½ hours). Each stock in an index study is
               optimised separately; nothing is pooled across stocks.
             </div>
           </fieldset>
@@ -188,8 +188,9 @@ export default function OrbLabPage() {
             <legend>How it is tested</legend>
             <div className="sub" style={{ lineHeight: 1.5 }}>
               The data is split into an optimisation period and the last {months} month{months === 1 ? "" : "s"} for verification.
-              One strategy: breakout and reversal trades on one opening range, one trade at a time. Rules are chosen in four stages
-              (range and breakout, then which trades and reversal rules, then stop/target/management, then filters) on the optimisation
+              Opening range breakout, one trade at a time: a 1-minute candle closing beyond the range is entered at that close, and every
+              trade exits at its stop-loss, its target or the square-off. Reversal trades are off for now. Rules are chosen in three stages
+              (opening range, then stop-loss and target, then entry window and trades per day) on the optimisation
               period only, scored on consistency, not on the single best profit. Walk-forward: {m.settings.wf_folds} folds, each
               re-optimised on earlier data and tested on the next window. A setting needs at least {m.settings.min_trades.orb ?? 30} trades
               to count.
@@ -494,7 +495,7 @@ function Recommendation({ rep }: { rep: Orb2Report }) {
             <tr><td>Best regime</td>{cols.map((k) => <td key={k}>{REGIME_LABEL[rc[`best_regime_${k}`] as string] ?? "–"}</td>)}</tr>
             <tr><td>Stop-loss</td>{cols.map((k) => <td key={k}>{(rc[`stop_${k}`] as string) ?? "–"}</td>)}</tr>
             <tr><td>Target</td>{cols.map((k) => <td key={k}>{(rc[`target_${k}`] as string) ?? "–"}</td>)}</tr>
-            <tr><td>Trade management</td>{cols.map((k) => <td key={k}>{(rc[`management_${k}`] as string) ?? "–"}</td>)}</tr>
+            <tr><td>Exit</td>{cols.map((k) => <td key={k}>{(rc[`management_${k}`] as string) ?? "–"}</td>)}</tr>
           </tbody>
         </table>
       </div>
@@ -725,7 +726,7 @@ function EquityAndTrades({ studyId, symbol, setup, verifyStart, configs }: {
   const at = sel < 0 ? rows.length - 1 : Math.min(sel, rows.length - 1);
   const picked = rows[at];
   const src = picked?.source || setup;
-  const showLeg = setup === "combined" || setup === "orb";
+  const showLeg = setup === "combined" || rows.some((r) => r.source === "reversal");   // older studies had reversal trades
   const gotoPage = (p: number, s: number) => { setPage(p); setSel(s); };
 
   return (

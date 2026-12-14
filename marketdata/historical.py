@@ -20,7 +20,8 @@ log = logging.getLogger(__name__)
 
 # Fyers limits (verified on a Standard plan, Dec 2026): 366 days/request for daily,
 # 100 days/request for minute resolutions; 5 req/s and 50 req/min. History depth on
-# Standard: ~5 years daily, exactly 365 days intraday. Older ranges return code -50 "Invalid input".
+# Standard: ~5 years daily, exactly 365 days intraday; Prime: intraday back to 2018+ (probed 2026-12-14).
+# Older ranges return code -50 "Invalid input".
 DAILY_CHUNK_DAYS = 365
 INTRADAY_CHUNK_DAYS = 100
 SECONDS_CHUNK_DAYS = 25
@@ -161,7 +162,7 @@ def backfill_series(conn, fetcher: HistoryFetcher, symbol: str, resolution: str,
     last = None if full else pg.last_ts(conn, symbol, resolution)
     start = last.astimezone(IST).date() if last else default_start
     if not is_daily(resolution):
-        # Intraday depth is a rolling 365 days. Clamp here (not only when settings are loaded), so a
+        # Intraday depth is a rolling window (INTRADAY_HISTORY_DAYS). Clamp here (not only when settings are loaded), so a
         # service running for days never asks for a range that has just fallen out of the window.
         start = max(start, datetime.now(IST).date() - timedelta(days=INTRADAY_HISTORY_DAYS))
     if start > end:

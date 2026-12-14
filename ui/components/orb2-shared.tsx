@@ -5,9 +5,9 @@
 import { num, int } from "@/lib/format";
 import type { Orb2Metrics, Orb2Setup } from "@/lib/api";
 
-/** "orb" is the strategy (breakout + reversal on one opening range); the rest only appear in older studies. */
+/** "orb" is the strategy (opening range breakout; reversal trades to be re-added); the rest only appear in older studies. */
 export const SETUPS: Orb2Setup[] = ["orb", "breakout", "reversal", "combined"];
-export const SETUP_LABEL: Record<Orb2Setup, string> = { orb: "ORB (breakout + reversal)", breakout: "Breakout", reversal: "Reversal", combined: "Combined" };
+export const SETUP_LABEL: Record<Orb2Setup, string> = { orb: "ORB", breakout: "Breakout", reversal: "Reversal", combined: "Combined" };
 /** Trade-level label inside the strategy: breakout / reversal (and how the reversal was triggered). */
 export const LEG_LABEL: Record<string, string> = { breakout: "Breakout", reversal: "Reversal", orb: "ORB", combined: "Combined" };
 export const REGIME_LABEL: Record<string, string> = { trending: "Trending", sideways: "Sideways", high_vol: "High volatility" };
