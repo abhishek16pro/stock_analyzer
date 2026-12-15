@@ -3,9 +3,20 @@
 // Shared by the ORB Lab page and its "Backtest my settings" panel: labels, number formats and the metrics table.
 
 import { num, int } from "@/lib/format";
-import type { Orb2Metrics, Orb2Setup } from "@/lib/api";
+import type { Orb2Metrics, Orb2Setup, Orb2TradeKind } from "@/lib/api";
 
-/** "orb" is the strategy (opening range breakout; reversal trades to be re-added); the rest only appear in older studies. */
+/** All / Breakout / Reversal buttons (trade-kind filter inside the ORB strategy). */
+export function KindFilter({ kind, setKind }: { kind: Orb2TradeKind; setKind: (k: Orb2TradeKind) => void }) {
+  return (
+    <span style={{ marginLeft: 12 }} className="seg">
+      {(["all", "breakout", "reversal"] as const).map((k) => (
+        <button key={k} className={kind === k ? "on" : ""} onClick={() => setKind(k)}>{k === "all" ? "All trades" : k === "breakout" ? "Breakout" : "Reversal"}</button>
+      ))}
+    </span>
+  );
+}
+
+/** "orb" is the strategy (opening range breakout + reversal); the rest only appear in older studies. */
 export const SETUPS: Orb2Setup[] = ["orb", "breakout", "reversal", "combined"];
 export const SETUP_LABEL: Record<Orb2Setup, string> = { orb: "ORB", breakout: "Breakout", reversal: "Reversal", combined: "Combined" };
 /** Trade-level label inside the strategy: breakout / reversal (and how the reversal was triggered). */
@@ -51,7 +62,7 @@ export const ROWS: [string, (m: Orb2Metrics, risk: number) => string, ((m: Orb2M
   ["Max drawdown", (m) => `${num(m.max_dd_pts)} pts · ${num(m.max_dd_r)} R`],
   ["Longest win / loss streak", (m) => `${m.max_win_streak ?? "–"} / ${m.max_loss_streak ?? "–"}`],
   ["Target hit / stopped out", (m) => `${pctv(m.target_rate)} / ${pctv(m.stop_rate)}`],
-  ["Exits stop · target · time · close", (m) => (m.exits ? `${m.exits.stop} · ${m.exits.target} · ${m.exits.time} · ${m.exits.eod}` : "–")],
+  ["Exits stop · target · reversed · close", (m) => (m.exits ? `${m.exits.stop} · ${m.exits.target} · ${m.exits.reverse ?? 0} · ${m.exits.eod}` : "–")],
   ["Avg favourable / adverse move", (m) => `${signed(m.avg_mfe_pts)} / ${signed(m.avg_mae_pts)}`],
   ["Average risk (entry→stop)", (m) => (missing(m.avg_risk_pts) ? "–" : `${num(m.avg_risk_pts)} pts`)],
   ["Top 3 trades share of profit", (m) => share(m.top3_share)],

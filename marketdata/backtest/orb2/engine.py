@@ -28,8 +28,8 @@ import numpy as np
 from ...sessions import NSE
 
 SQUARE_OFF = NSE.square_off          # NSE value; the simulators use their Bars' session (b.session.square_off)
-REASONS = ("stop", "target", "time", "eod")
-STOP, TARGET, TIME, EOD = 0, 1, 2, 3
+REASONS = ("stop", "target", "time", "eod", "reverse")
+STOP, TARGET, TIME, EOD, REVERSE = 0, 1, 2, 3, 4      # reverse: closed by the opposite (ORB reversal) entry
 AGG = ("n", "wins", "pts", "gross_win", "gross_loss", "r")   # per (combination, day) aggregates
 
 
@@ -51,6 +51,7 @@ class Book:
         self.worst = np.full(sh, np.nan)
         self.ent_t = np.full(sh, -1, np.int32)
         self.last_reason = np.full(sh, -1, np.int8)      # why each slot's latest position closed (REASONS index)
+        self.last_exit = np.full(sh, np.nan)              # ... and at what price
         self.agg = np.zeros((len(AGG), C, D))
         self.record = record
         self.meta: dict[str, np.ndarray] = {}
@@ -58,16 +59,16 @@ class Book:
 
     # ------------------------------------------------------------ entries
 
-    def open(self, m, side, px, stop, t, meta: dict | None = None):
+    def open(self, m, side, px, stop, t, meta: dict | None = None, tgt_pct=None):
         """Open positions where m is True. Returns the mask of positions actually opened
-        (the stop must be on the losing side of the entry)."""
+        (the stop must be on the losing side of the entry). tgt_pct overrides P["tgt_pct"] for these entries."""
         P = self.P
         side = np.broadcast_to(side, m.shape)
         risk = (px - stop) * side
         ok = m & np.isfinite(px) & np.isfinite(stop) & (risk > 0)
         if not ok.any():
             return ok
-        tp = P["tgt_pct"]
+        tp = P["tgt_pct"] if tgt_pct is None else tgt_pct
         target = np.where(tp > 0, px * (1 + side * tp / 100), side * np.inf)
         pp = P["part_pct"]
         part = np.where(pp > 0, px * (1 + side * pp / 100), np.nan)
@@ -133,6 +134,15 @@ class Book:
             self.worst = np.where(m, self.stop, self.worst)
             self._close(m, self.stop, STOP, t)
 
+    def close_now(self, m, px, t, reason=REVERSE):
+        """Close the open positions in m at px on bar t (e.g. at the close of a bar that opens the opposite trade)."""
+        m = m & (self.pos != 0)
+        if m.any():
+            px = np.broadcast_to(px, m.shape)
+            self.best = np.where(m, np.where(self.pos > 0, np.fmax(self.best, px), np.fmin(self.best, px)), self.best)
+            self.worst = np.where(m, np.where(self.pos > 0, np.fmin(self.worst, px), np.fmax(self.worst, px)), self.worst)
+            self._close(m, px, reason, t)
+
     def square_off(self, t, CF):
         m = self.pos != 0
         if m.any():
@@ -171,6 +181,7 @@ class Book:
         self.pos[m] = 0
         self.ent_t[m] = -1
         self.last_reason[m] = reason
+        self.last_exit[m] = px[m]
 
     # ------------------------------------------------------------ output
 

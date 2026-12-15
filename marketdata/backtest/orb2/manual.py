@@ -1,5 +1,5 @@
-"""ORB Lab "Backtest my settings": run the user's own settings of the ORB strategy (opening range breakout,
-unified.py; reversal trades to be re-added) on a stock's history.
+"""ORB Lab "Backtest my settings": run the user's own settings of the ORB strategy (opening range breakout +
+reversal, unified.py) on a stock's history.
 
 No optimisation and no hold-out period: one configuration, simulated over every stored session
 (or a chosen date range), with the same engine, fills and statistics as the optimiser. Points and R, no costs.
@@ -20,6 +20,7 @@ import numpy as np
 
 from ...sessions import NSE, Session, session_for
 from .. import data
+from . import checks
 from . import features
 from . import metrics as mt
 from . import optimize as op
@@ -29,6 +30,7 @@ from .engine import REASONS
 
 SETUPS = {"orb": un}
 TIME_LO = {"or_start": 0, "last_entry": 1}       # earliest bar for each time field
+OPTIONAL_TIME = ("last_entry",)                   # blank = off (stored as 0)
 
 
 def last_bar(session: Session) -> int:
@@ -50,23 +52,22 @@ def _opts(d: dict) -> list[dict]:
 
 def _stop_target() -> list[dict]:
     return [
-        {"group": "Stop-loss & target", "fields": [
-            _f("sl_pct", "Stop-loss (% from entry)", "The stop is this % away from the entry price. Example: entry 1,000 and "
+        {"group": "Breakout stop-loss & target", "fields": [
+            _f("sl_pct", "Stop-loss (% from entry)", "Breakout trades: the stop is this % away from the entry price. Example: entry 1,000 and "
                "0.5% = stop at 995 for a long, 1,005 for a short.", lo=0.01, hi=20, step=0.05, unit="%"),
-            _f("tgt_pct", "Target (% from entry)", "Profit target this % away from the entry price. A trade exits at "
+            _f("tgt_pct", "Target (% from entry)", "Breakout trades: profit target this % away from the entry price. A trade exits at "
                "the stop-loss, the target or {sq}, whichever comes first.", lo=0.01, hi=50, step=0.05, unit="%"),
         ]},
     ]
 
 
 # Exits are only stop-loss, target or the square-off (no partial booking, break-even, trailing stop or time exit).
+# Optional entry cut-off: blank = new trades until the square-off (the optimiser fills it in when later hours lost).
 def _timing() -> list[dict]:
     return [
-        _f("last_entry", "No new trades after", "Latest time a new trade can be opened. Open trades are still closed at {sq}.",
-           kind="time"),
-        _f("max_trades", "Max trades per day", "One trade at a time. After a trade closes a new breakout is needed for "
-           "the next one.",
-           kind="int", lo=1, hi=20, step=1),
+        _f("last_entry", "No new trades after (optional)", "Leave blank to allow new trades until {sq}. The optimiser "
+           "fills this in when trades entered from that hour on lost money in its optimisation period. Open trades "
+           "still close at {sq}.", kind="time"),
     ]
 
 
@@ -79,7 +80,20 @@ ORB_FIELDS = [
            "the range high (buy) or below the range low (sell).", kind="int", lo=1, hi=240, step=1, unit="min"),
     ]},
     *_stop_target(),
-    {"group": "Entry window", "fields": _timing()},
+    {"group": "Reversal trades", "fields": [
+        _f("cons_bars", "Consolidation (candles)", "The breakout fails when a candle closes back inside the "
+           "range. That candle and the next ones, this many in all, form the consolidation box (highest high, lowest "
+           "low). The first close beyond the box on the side opposite the breakout opens the reversal trade at that "
+           "close (an open breakout trade is closed there). A close back beyond the range on the breakout side cancels "
+           "the box. No reversal if the breakout reached its target. The optimiser tries 3, 5, 10, 15 and 20.",
+           kind="int", lo=1, hi=un.CONS_MAX, step=1, unit="candles"),
+        _f("rev_sl_pct", "Reversal stop-loss (% from entry)", "Reversal trades: the stop is this % away from the entry "
+           "price.", lo=0.01, hi=20, step=0.05, unit="%"),
+        _f("rev_tgt_pct", "Reversal target (% from entry)", "Reversal trades: profit target this % away from the entry "
+           "price. Exits at the stop-loss, the target or {sq}, whichever comes first.", lo=0.01, hi=50, step=0.05,
+           unit="%"),
+    ]},
+    {"group": "Entry cut-off", "fields": _timing()},
 ]
 
 FIELDS = {"orb": ORB_FIELDS}
@@ -92,7 +106,6 @@ DEFAULTS = {"orb": {**un.DEFAULTS}}
 def defaults_for(setup: str, session: Session = NSE) -> dict:
     d = dict(DEFAULTS[setup])
     d["or_start"] = 0.0
-    d["last_entry"] = float(session.index(op.DEFAULT_LAST_ENTRY[session.name][setup]))
     return d
 
 
@@ -112,6 +125,8 @@ def fields_for(setup: str, session: Session = NSE) -> list[dict]:
 
 
 def _public_value(field: dict, v, session: Session = NSE):
+    if field["key"] in OPTIONAL_TIME and not v:
+        return ""
     if field["kind"] == "time":
         return session.time(int(v))
     return int(v) if float(v).is_integer() else round(float(v), 4)
@@ -178,7 +193,7 @@ def clean(setup: str, raw: dict | None, session: Session = NSE) -> dict:
     # cross-field rules
     if cfg["or_start"] + cfg["or_min"] >= session.square_off:
         errors.append(f"The opening range must end before the {session.time(session.square_off)} square-off")
-    elif cfg["last_entry"] <= cfg["or_start"] + cfg["or_min"]:
+    elif cfg.get("last_entry") and cfg["last_entry"] <= cfg["or_start"] + cfg["or_min"]:
         errors.append("'No new trades after' must be later than the end of the opening range "
                       f"({session.time(int(cfg['or_start'] + cfg['or_min']))})")
     if errors:
@@ -210,8 +225,20 @@ def _trades_out(t: dict, setup: str, session: Session = NSE) -> list[dict]:
             "pts": round(float(t["pts"][i]), 2), "r": round(float(t["r"][i]), 3),
             "mfe": _num(t["mfe"][i]), "mae": _num(t["mae"][i]),
             "regime": rg.REGIMES[int(rv_)] if np.isfinite(rv_) else None,
+            "break_time": _bar_time(t, "breakout_t", i, session),
+            "cons_time": _bar_time(t, "cons_t", i, session),     # reversals: the consolidation box (chart)
+            "box_high": _num(t["box_high"][i]) if "box_high" in t else None,
+            "box_low": _num(t["box_low"][i]) if "box_low" in t else None,
         })
     return out
+
+
+def _bar_time(t: dict, col: str, i: int, session: Session):
+    """For reversal trades: the time of the day's breakout they reverse (chart); None for breakout trades."""
+    if col not in t or "setup" not in t or t["setup"][i] != "reversal":
+        return None
+    v = float(t[col][i])
+    return session.time(int(v)) if np.isfinite(v) and v >= 0 else None
 
 
 def _num(x):
@@ -240,6 +267,14 @@ def _months(t: dict) -> list[dict]:
         out.append({"month": str(m), **{k: s.get(k) for k in ("trades", "win_rate", "net_pts", "net_r", "profit_factor",
                                                               "expectancy_r")}})
     return out
+
+
+def _by_entry_time(t: dict, session: Session, first_bar: int = 0) -> list[dict]:
+    return checks.by_entry_time(t, session, first_bar)
+
+
+def _trigger_test(b, f, cfg: dict, in_range: np.ndarray, regime_kw: dict, cost_pct: float) -> list[dict]:
+    return checks.trigger_test(b, f, cfg, {"all": in_range}, regime_kw, cost_pct)["all"]
 
 
 def day_chart(symbol: str, day: date) -> dict:
@@ -281,6 +316,8 @@ def run(symbol: str, configs: dict[str, dict], risk_amount: float = 1000.0,
     money view (return %, Rs, after costs) per setup: {"full"}, plus {"optimisation", "verification"} before / from
     `split` when given."""
     t0 = time.time()
+    # settings saved before a key existed (e.g. older sector studies) run with that key's default
+    configs = {k: ({**SETUPS[k].DEFAULTS, **v} if k in SETUPS else v) for k, v in configs.items()}
     # Simulate on the full history so ATR / averages for the first days of a date range use the days before it,
     # then keep only the sessions inside [start, end].
     b = data.load(symbol)
@@ -309,6 +346,8 @@ def run(symbol: str, configs: dict[str, dict], risk_amount: float = 1000.0,
             "summary": mt.summary(t or None, None, risk_amount),
             "regimes": mt.by_regime(t or None),
             "months": _months(t),
+            "by_entry_time": _by_entry_time(t, ses, int(configs[name]["or_start"] + configs[name]["or_min"])
+                                            if name in configs else 0),
             "equity": _equity(t),
             "trades": _trades_out(t, name, ses),
         }
@@ -321,6 +360,8 @@ def run(symbol: str, configs: dict[str, dict], risk_amount: float = 1000.0,
                 ver = t["date"] >= data.date_to_ordinal(split)
                 m["optimisation"], m["verification"] = money(t, ~ver, capital), money(t, ver, capital)
             results[name]["money"] = m
+        if name == "orb" and name in configs:
+            results[name]["trigger_test"] = _trigger_test(b, f, configs[name], in_range, rk, cost_pct)
         if name in configs:
             results[name]["rules"] = op.describe(name, configs[name], ses, float(b.avg_price))
             results[name]["config"] = {fd["key"]: _public_value(fd, configs[name][fd["key"]], ses)

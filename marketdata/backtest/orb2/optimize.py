@@ -6,14 +6,18 @@ Periods (per stock, counted back from its latest session, so they grow with more
                 fold i trains on all optimisation days before test window i (3 windows covering the
                 second half of the optimisation period).
 
-Strategy: ORB breakout on one opening range (unified.py, setup key "orb"; reversal trades to be re-added); the older
+Strategy: ORB breakout + reversal on one opening range (unified.py, setup key "orb"); the older
 single-setup modules (breakout.py, reversal.py) remain for the manual-backtest tests and old studies only.
 Search in stages to limit the number of combinations:
   1. opening range (start, minutes)                                                   -> top K
-  2. stop % x target %                                                                -> top K
-  3. entry deadline x trades per day                                                  -> best
-(ORB: breakout = a candle close beyond the range, no filters; exits = stop, target or square-off only; reversal
-trades are out until their new rules are added. The older setups also search more rules in more stages.)
+  2. breakout stop % x target %                                                       -> top K
+  3. reversal consolidation length (candles in the box after the close back inside)   -> top K
+  4. reversal stop % x reversal target %                                              -> best
+  then the entry cut-off (auto_cutoff: the first hour that lost money, optimisation days only).
+(ORB: breakout = the day's first candle close beyond the range; reversal = the opposite trade when the breakout
+fails: price closes back inside the range, consolidates for `cons_bars` candles and closes beyond that box on
+the side opposite the breakout; exits = stop, target or square-off only. The older setups
+also search more rules in more stages.)
 All distances are % of price (no ATR), so the same grid fits every stock and commodity.
 Each stage ranks by a robustness score (metrics.score: t-statistic of daily R, minus a drawdown
 penalty, ineligible below a minimum trade count) blended 50/50 with the mean score of its neighbours in
@@ -32,6 +36,7 @@ import numpy as np
 from ...sessions import MCX, NSE, Session
 from .. import data
 from . import breakout as bo
+from . import checks
 from . import features
 from . import metrics as mt
 from . import regime as rg
@@ -71,7 +76,7 @@ SESSION_AXES = {
 # Default entry deadline when the user's own settings start from the defaults (manual backtest).
 DEFAULT_LAST_ENTRY = {"NSE": {"breakout": "12:15", "reversal": "13:30", "orb": "13:30"},
                       "MCX": {"breakout": "21:00", "reversal": "21:00", "orb": "21:00"}}
-STAGE_NAMES = {"orb": ["opening range", "stop-loss & target", "entry window, trades per day"],
+STAGE_NAMES = {"orb": ["opening range", "breakout stop-loss & target", "reversal consolidation", "reversal stop-loss & target"],
                "breakout": ["entry rules", "stops, targets, management", "filters, timing"],
                "reversal": ["entry rules", "stops, targets, management", "filters, timing"]}
 
@@ -79,6 +84,7 @@ STAGE_NAMES = {"orb": ["opening range", "stop-loss & target", "entry window, tra
 # Stop and target, % from the entry price (target 0 = none: held to stop / trail / time / square-off).
 SL_PCT = [0.25, 0.4, 0.6, 0.8, 1.0, 1.5]
 TGT_PCT = [0.5, 0.75, 1.0, 1.5, 2.0, 3.0, 0.0]
+CONS_BARS = list(checks.CONS_TEST)          # ORB reversal: candles in the consolidation box
 
 
 def grids(setup: str, session: Session = NSE) -> list[dict]:
@@ -92,12 +98,14 @@ def grids(setup: str, session: Session = NSE) -> list[dict]:
             {**off, "trail_pct": 1.0, "trail_after_pct": 1.0},
             {**off, "max_hold": 60}]
     if setup == "orb":
-        # Breakout (candle close beyond the range, no filters); exits are stop, target or square-off only.
-        # Searched: the range, stop/target, timing. (Reversal trades are out until their new rules are added.)
+        # Breakout (the day's first close beyond the range) + reversal when it fails; exits are stop, target or
+        # square-off only. Searched: the range, the breakout stop/target, the reversal consolidation length and stop/target.
+        tgt = [x for x in TGT_PCT if x > 0]
         return [
             {"or_start": ax["or_start"], "or_min": [5, 10, 15, 20, 30, 45, 60]},
-            {"sl_pct": SL_PCT, "tgt_pct": [x for x in TGT_PCT if x > 0]},
-            {"last_entry": ax["last_entry"]["orb"], "max_trades": [1, 2, 3]},
+            {"sl_pct": SL_PCT, "tgt_pct": tgt},
+            {"cons_bars": CONS_BARS},
+            {"rev_sl_pct": SL_PCT, "rev_tgt_pct": tgt},
         ]
     if setup == "breakout":
         entry_opts = [{"trig": 0, "confirm": 0, "entry": 0}, {"trig": 0, "confirm": 1, "entry": 0},
@@ -181,6 +189,40 @@ def run_trades(setup: str, b, f, combo: dict, regime_kw: dict, cost_pct: float =
     return t
 
 
+CUTOFF_MIN_TRADES = 5      # an hour with fewer optimisation trades than this is too thin to judge
+
+
+def auto_cutoff(setup: str, b, f, cfg: dict | None, days: np.ndarray, regime_kw: dict, cost_pct: float = 0.0):
+    """ORB entry cut-off from the data. The chosen settings are run with no cut-off; on `days` only (the
+    optimisation / fold training days) the trades are grouped by the clock hour of entry. The FIRST hour whose
+    total R is negative (with at least CUTOFF_MIN_TRADES trades) becomes `last_entry`: no new trades from the start
+    of that hour, for the rest of the day. The first hour after the opening range is never cut (it is where the
+    strategy trades most). No losing hour = no cut-off (last_entry 0).
+    Returns (config, info or None, trades without the cut-off)."""
+    if setup != "orb" or not cfg:
+        return cfg, None, {}
+    base = {**cfg, "last_entry": 0}
+    t = run_trades(setup, b, f, base, regime_kw, cost_pct)
+    if not t:
+        return base, None, t
+    m = days[t["day"]]
+    et, r, pts = t["entry_t"][m], t["r"][m], t["pts"][m]
+    ses = b.session
+    start = int(ses.start[:2]) * 60 + int(ses.start[3:5])
+    hour = (start + et) // 60
+    for h in np.unique(hour)[1:]:                     # skip the first hour after the range
+        in_h = hour == h
+        if in_h.sum() < CUTOFF_MIN_TRADES or r[in_h].sum() >= 0:
+            continue
+        c = int(h) * 60 - start                       # bar where that hour starts
+        tail = et >= c
+        info = {"time": ses.time(c), "hour_trades": int(in_h.sum()), "hour_r": round(float(r[in_h].sum()), 2),
+                "trades": int(tail.sum()), "r": round(float(r[tail].sum()), 2),
+                "pts": round(float(pts[tail].sum()), 2), "of_trades": int(len(et))}
+        return {**base, "last_entry": float(c)}, info, t
+    return base, None, t
+
+
 # ------------------------------------------------------------------ periods
 
 def verify_start(last: date, verify_months: int) -> date:
@@ -218,7 +260,9 @@ def optimise_setup(setup: str, b, f, opt, fold_masks, s: dict, log) -> dict:
     windows = [("final", opt)] + [(f"fold{i + 1}", tr) for i, (tr, _) in enumerate(fold_masks)]
     min_tr = {name: max(8, int(round(min_full * m.sum() / max(opt_days, 1)))) for name, m in windows}
 
-    bases = [mod.default_combo(last_entry=b.session.index(DEFAULT_LAST_ENTRY[b.session.name][setup]))]
+    # ORB searches without a cut-off (auto_cutoff sets one afterwards); the older setups start from a default deadline
+    first = {} if setup == "orb" else {"last_entry": b.session.index(DEFAULT_LAST_ENTRY[b.session.name][setup])}
+    bases = [mod.default_combo(**first)]
     allowed = {name: None for name, _ in windows}         # None = every combination of the stage
     tested = 0
     stage_tables = []
@@ -348,14 +392,24 @@ def _describe_orb(c: dict, session: Session, price: float | None) -> list[list[s
     ors = int(c.get("or_start", 0))
     ex = (lambda v: f" (~{float(v) * price / 100:,.2f} pts at {price:,.0f})") if price else (lambda v: "")
     rows = [["Opening range duration", f"{int(c['or_min'])} min ({t(ors)}-{t(ors + c['or_min'])})"],
-            ["Breakout trades", "a 1-minute candle closes above the range high (buy) or below the range low (sell): "
-                                "enter at that close, if no trade is open"],
-            ["Reversal trades", "off for now (new rules to be added)"]]
+            ["Breakout trades", "the day's first 1-minute candle close above the range high (buy) or below the "
+                                "range low (sell): enter at that close"],
+            ["Reversal trades", f"the breakout fails: a candle closes back inside the range, the next "
+                                f"{int(c.get('cons_bars', 5))} candles (that one included) form a consolidation box, "
+                                "then a candle closes beyond the box on the side opposite the breakout: enter the "
+                                "opposite trade at that close (an open breakout trade is closed there); a close back "
+                                "beyond the range on the breakout side cancels the box; none if the breakout reached "
+                                "its target"]]
+    tg = lambda v: f"{_pct(v)} from entry{ex(v)}" if v else f"none (held to stop or {sq})"  # noqa: E731
     rows += [["Stop-loss", f"{_pct(c['sl_pct'])} from entry{ex(c['sl_pct'])}"],
-             ["Target", f"{_pct(c['tgt_pct'])} from entry{ex(c['tgt_pct'])}" if c.get("tgt_pct")
-              else f"none (held to stop or {sq})"],
+             ["Target", tg(c.get("tgt_pct"))],
+             ["Reversal stop-loss", f"{_pct(c.get('rev_sl_pct', c['sl_pct']))} from entry"
+                                    f"{ex(c.get('rev_sl_pct', c['sl_pct']))}"],
+             ["Reversal target", tg(c.get("rev_tgt_pct", c.get("tgt_pct")))],
              ["Exit", f"stop-loss, target or the {sq} square-off, whichever comes first"],
-             ["Entry window", f"until {t(c['last_entry'])}, max {int(c['max_trades'])} trade(s)/day, one at a time"]]
+             ["Trades per day", "one breakout and at most one reversal, one at a time; "
+              + (f"no new trades from {t(c['last_entry'])} (the first hour that lost money in the optimisation period)"
+                 if c.get("last_entry") else f"new trades until the {sq} square-off")]]
     return rows
 
 
@@ -398,7 +452,7 @@ def optimise_stock(symbol: str, settings: dict | None = None, log=None) -> tuple
         res = optimise_setup(setup, b, f, opt, fold_masks, s, log)
         store["_records"][setup] = {"walk_forward_picks": {k: (_public(v) if v else None) for k, v in res["final"].items()},
                                     "stages": res["records"]}
-        cfg = res["final"]["final"]
+        cfg, cutoff, uncut = auto_cutoff(setup, b, f, res["final"]["final"], opt, rk, cost)
         entry = {"tested_combinations": res["tested"], "stages": res["stages"], "config": _public(cfg) if cfg else None,
                  "parameters": describe(setup, cfg, b.session, b.avg_price)}
         if not cfg:
@@ -411,7 +465,7 @@ def optimise_stock(symbol: str, settings: dict | None = None, log=None) -> tuple
         # walk-forward: each fold's own pick measured on its test window
         wf_parts, wf_folds = [], []
         for i, (trn, te) in enumerate(fold_masks):
-            fc = res["final"].get(f"fold{i + 1}")
+            fc, _, _ = auto_cutoff(setup, b, f, res["final"].get(f"fold{i + 1}"), trn, rk, cost)
             if not fc or not te.any():
                 wf_folds.append({"fold": i + 1, "trades": 0})
                 continue
@@ -428,6 +482,13 @@ def optimise_stock(symbol: str, settings: dict | None = None, log=None) -> tuple
             entry["by_setup"] = {name: {"optimisation": mt.summary(tr, mo & (tr["setup"] == name)),
                                         "verification": mt.summary(tr, mv & (tr["setup"] == name))}
                                  for name in un.LEGS}
+        if setup == "orb":                               # extra checks on the frozen configuration
+            first = int(cfg.get("or_start", 0) + cfg["or_min"])
+            entry["cutoff"] = cutoff                     # None = no hour lost money: trades until the square-off
+            # by entry time WITHOUT the cut-off, so the hours it removed are visible
+            entry["by_entry_time"] = {p: checks.by_entry_time(uncut, b.session, first, mk[uncut["day"]] if uncut else None)
+                                      for p, mk in (("optimisation", opt), ("verification", ver))}
+            entry["trigger_test"] = checks.trigger_test(b, f, cfg, {"optimisation": opt, "verification": ver}, rk, cost)
         entry["status"] = "ok"
         report["setups"][setup] = entry
 

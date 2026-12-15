@@ -210,6 +210,13 @@ def get_trades(sid: int):
     if period in ("optimisation", "verification"):
         where.append("period = %s")
         params.append(period)
+    kind = request.args.get("kind")                  # breakout / reversal trades only (ORB strategy)
+    curve_where, curve_params = ["study_id = %s", "symbol = %s", "setup = %s"], [sid, symbol, setup]
+    if kind in ("breakout", "reversal"):
+        where.append("source = %s")
+        params.append(kind)
+        curve_where.append("source = %s")
+        curve_params.append(kind)
     clause = " AND ".join(where)
     with pg.connect() as conn:
         total = conn.execute(f"SELECT count(*) FROM orb2_trades WHERE {clause}", params).fetchone()[0]
@@ -219,8 +226,8 @@ def get_trades(sid: int):
             f" LIMIT %s OFFSET %s",
             [*params, limit, offset]).fetchall()
         curve = conn.execute(
-            f"SELECT day, period, sum(pts), count(*) FROM orb2_trades WHERE study_id = %s AND symbol = %s AND setup = %s"
-            f" GROUP BY 1, 2 ORDER BY 1", [sid, symbol, setup]).fetchall()
+            f"SELECT day, period, sum(pts), count(*) FROM orb2_trades WHERE {' AND '.join(curve_where)}"
+            f" GROUP BY 1, 2 ORDER BY 1", curve_params).fetchall()
     keys = ("day", "period", "side", "entry_time", "exit_time", "entry", "stop", "target", "exit", "reason", "partial",
             "pts", "r", "mfe", "mae", "regime", "source", "contract")
     cum, eq = 0.0, []

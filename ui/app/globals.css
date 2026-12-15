@@ -192,6 +192,9 @@ textarea.code { width: 100%; min-height: 180px; font: 12px/1.45 var(--mono); col
 .tc-down line { stroke: var(--candle-down); stroke-width: 1; } .tc-down rect { fill: var(--candle-down); }
 .chart .tc-orbox { fill: var(--series-1); fill-opacity: .12; stroke: var(--series-1); stroke-width: 1; }
 .chart .tc-orline { stroke: var(--series-1); stroke-width: 1.5; stroke-dasharray: 5 4; }
+.chart .tc-mark circle { fill: var(--card); stroke: var(--series-1); stroke-width: 2; }
+.chart .tc-mark text { font-size: 11px; font-weight: 600; fill: var(--series-1); }
+.chart .tc-consbox { fill: var(--series-4); fill-opacity: .14; stroke: var(--series-4); stroke-width: 1.5; stroke-dasharray: 4 3; }
 .chart .tc-trigline { stroke: var(--series-1); stroke-width: 1; stroke-dasharray: 1 3; }
 .chart .tc-reward { fill: var(--up); fill-opacity: .13; }
 .chart .tc-risk { fill: var(--down); fill-opacity: .13; }
@@ -213,6 +216,7 @@ textarea.code { width: 100%; min-height: 180px; font: 12px/1.45 var(--mono); col
 .legend .lg-sl { background: var(--down); height: 3px !important; vertical-align: 3px !important; }
 .legend .lg-tgt { background: var(--up); height: 3px !important; vertical-align: 3px !important; }
 .legend .lg-exit { background: var(--muted); border-radius: 50% !important; }
+.legend .lg-cons { background: color-mix(in srgb, var(--series-4) 25%, transparent); border: 1px dashed var(--series-4); }
 .legend .lg-trig { border-top: 2px dotted var(--series-1); height: 0 !important; vertical-align: 3px !important; }
 .tc-words { margin: 8px 0 0; padding-left: 18px; font-size: 13px; line-height: 1.6; }
 tr.pick { cursor: pointer; }

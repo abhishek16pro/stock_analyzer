@@ -16,18 +16,19 @@ class SchemaTests(unittest.TestCase):
         self.assertEqual(manual.clean("orb", sch["orb"]["defaults"]), {k: float(v) for k, v in un.DEFAULTS.items()})
 
     def test_time_fields_are_clock_times(self):
-        self.assertEqual(manual.schema()["orb"]["defaults"]["last_entry"], data.index_time(un.DEFAULTS["last_entry"]))
+        self.assertEqual(manual.schema()["orb"]["defaults"]["or_start"], data.index_time(un.DEFAULTS["or_start"]))
 
 
 class CleanTests(unittest.TestCase):
     def test_values_are_applied(self):
-        c = manual.clean("orb", {"or_min": 30, "sl_pct": 0.75, "tgt_pct": 1.5, "last_entry": "14:00", "max_trades": 3})
-        self.assertEqual((c["or_min"], c["sl_pct"], c["tgt_pct"], c["max_trades"]), (30, 0.75, 1.5, 3))
+        c = manual.clean("orb", {"or_min": 30, "sl_pct": 0.75, "tgt_pct": 1.5, "cons_bars": 10, "last_entry": "14:00"})
+        self.assertEqual((c["or_min"], c["sl_pct"], c["tgt_pct"], c["cons_bars"]), (30, 0.75, 1.5, 10))
         self.assertEqual(c["last_entry"], data.minute_index("14:00"))
+        self.assertEqual(manual.clean("orb", {"last_entry": ""})["last_entry"], 0)      # blank = no cut-off
 
     def test_rejects_out_of_range_and_bad_choices(self):
-        for bad in ({"or_min": 0}, {"or_min": 241}, {"or_min": 2.5}, {"max_trades": 0}, {"tgt_pct": 0},
-                    {"sl_pct": 0}, {"sl_pct": 25}, {"last_entry": "15:20"}, {"last_entry": "nonsense"}):
+        for bad in ({"or_min": 0}, {"or_min": 241}, {"or_min": 2.5}, {"cons_bars": 0}, {"cons_bars": 2.5}, {"tgt_pct": 0},
+                    {"sl_pct": 0}, {"sl_pct": 25}, {"rev_sl_pct": 0}, {"last_entry": "09:20"}, {"or_start": "15:20"}, {"or_start": "nonsense"}):
             with self.assertRaises(ValueError, msg=bad):
                 manual.clean("orb", bad)
 
@@ -40,7 +41,8 @@ class CleanTests(unittest.TestCase):
     def test_removed_breakout_and_exit_settings_are_ignored(self):
         removed = {"brk": 0, "rev": 0, "trig": 1, "buf_pct": 0.1, "vol_mult": 2, "entry": 1, "confirm": 2,
                    "max_dist_pct": 0.2, "direction": -1, "part_pct": 1, "be": 1, "trail_pct": 0.5, "max_hold": 60,
-                   "min_retests": 1, "min_move_pct": 0.2, "reject": 1, "rev_confirm": 1}
+                   "min_retests": 1, "min_move_pct": 0.2, "reject": 1, "rev_confirm": 1,
+                   "zone_pct": 10, "max_trades": 3, "rev_trigger": 2}
         c = manual.clean("orb", removed)                         # old saved settings
         self.assertFalse(set(removed) & set(c))
         keys = {f["key"] for g in manual.fields_for("orb") for f in g["fields"]}

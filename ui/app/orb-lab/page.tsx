@@ -5,13 +5,14 @@ import {
   api, del, post, usePoll,
   type Orb2Meta, type Orb2Metrics, type Orb2Report, type Orb2Robustness, type Orb2Setup, type Orb2SetupReport,
   type Orb2StockRow, type Orb2Study, type Orb2StudyRow, type Orb2Trades,
+  type Orb2EntryTimeRow, type Orb2TriggerTestRow, type Orb2TradeKind, entryRowFor,
 } from "@/lib/api";
 import { duration, int, num, ymdhm } from "@/lib/format";
 import { useToast } from "@/components/Toast";
 import { EquityChart } from "@/components/Charts";
 import { TradeChart } from "@/components/TradeChart";
 import {
-  LEG_LABEL, MetricsTable, REGIME_LABEL, SETUP_LABEL, SETUPS, barTime, missing, pointNote, sessionStart, pctv, pf, share, shortTicker, signed, toneOf, yesNo,
+  LEG_LABEL, MetricsTable, REGIME_LABEL, SETUP_LABEL, SETUPS, barTime, missing, pointNote, sessionStart, pctv, pf, share, shortTicker, signed, toneOf, yesNo, KindFilter,
 } from "@/components/orb2-shared";
 import OrbManual, { type ManualPreset } from "@/components/OrbManual";
 import SectorLab from "@/components/SectorLab";
@@ -59,6 +60,7 @@ export default function OrbLabPage() {
     const values: Record<string, number | string> = { ...config };
     const start = sessionStart(sym);   // time settings are bar indices of the stock's session
     for (const k of ["last_entry", "or_start"]) if (typeof config[k] === "number") values[k] = barTime(Number(config[k]), start);
+    if (!config.last_entry) values.last_entry = "";   // 0 = no entry cut-off
     setPreset({ symbol: sym, setup: "orb", values, source, nonce: Date.now() });
     setTab("manual");
     window.scrollTo({ top: 0 });
@@ -113,7 +115,7 @@ export default function OrbLabPage() {
           <h1>ORB Lab · {tab === "optimise" ? "per-stock optimisation" : tab === "manual" ? "backtest my settings" : "sector lab"}</h1>
           <p>
             {tab === "optimise"
-              ? "Finds the best rules of the ORB strategy (opening range breakout) for each stock on its own, checks them with walk-forward tests, then measures them on the last months that the optimiser never saw."
+              ? "Finds the best rules of the ORB strategy (opening range breakout + reversal) for each stock on its own, checks them with walk-forward tests, then measures them on the last months that the optimiser never saw."
               : tab === "manual" ? "Run your own ORB strategy settings on one stock over all its stored history (or a period you choose). No optimisation, no hold-out months."
                 : "Optimise every stock of a sector, then run each stock's settings unchanged on all the other stocks to find settings that hold up across the sector."}
             {tab === "sector" ? " Results are after brokerage, taxes and slippage." : " Results are in price points and R, with no brokerage."}
@@ -180,7 +182,7 @@ export default function OrbLabPage() {
             </div>
             {m.busy && <div className="sub">Study #{m.busy} is running. One study runs at a time.</div>}
             <div className="sub">
-              Under a minute per stock (about 25 s for 5 years of data), longer for a commodity (its day is 14½ hours). Each stock in an index study is
+              About 1½ minutes per stock for 5 years of data, longer for a commodity (its day is 14½ hours). Each stock in an index study is
               optimised separately; nothing is pooled across stocks.
             </div>
           </fieldset>
@@ -188,9 +190,12 @@ export default function OrbLabPage() {
             <legend>How it is tested</legend>
             <div className="sub" style={{ lineHeight: 1.5 }}>
               The data is split into an optimisation period and the last {months} month{months === 1 ? "" : "s"} for verification.
-              Opening range breakout, one trade at a time: a 1-minute candle closing beyond the range is entered at that close, and every
-              trade exits at its stop-loss, its target or the square-off. Reversal trades are off for now. Rules are chosen in three stages
-              (opening range, then stop-loss and target, then entry window and trades per day) on the optimisation
+              Opening range breakout + reversal, one trade at a time. Breakout: the day&apos;s first 1-minute close beyond the range,
+              entered at that close. Reversal: the breakout fails (a candle closes back inside the range), price consolidates for a few
+              candles (the length is picked per stock), and the first close beyond that box on the side opposite the breakout opens the
+              opposite trade. At most one breakout and one reversal a day. Every trade exits at its
+              stop-loss, its target or the square-off. Rules are chosen in four stages (opening range, breakout stop-loss and target,
+              consolidation length, reversal stop-loss and target), then an entry cut-off at the first hour that lost money, on the optimisation
               period only, scored on consistency, not on the single best profit. Walk-forward: {m.settings.wf_folds} folds, each
               re-optimised on earlier data and tested on the next window. A setting needs at least {m.settings.min_trades.orb ?? 30} trades
               to count.
@@ -600,6 +605,18 @@ function SetupSection({ setup, e, rb, rep, risk, studyId, symbol, onUse }: {
       )}
 
       {e.regimes && <RegimeTable e={e} />}
+      {e.by_entry_time && <EntryTimeTable rows={e.by_entry_time} cutoff={e.cutoff?.time ?? null} />}
+      {e.by_entry_time && (
+        <div className="sub">
+          {e.cutoff
+            ? <>Entry cut-off: <b>no new trades from {e.cutoff.time}</b>. {e.cutoff.hour_r !== undefined
+                ? <>In the optimisation period {e.cutoff.time} was the first hour to lose money ({int(e.cutoff.hour_trades)} trades, {signed(e.cutoff.hour_r, 2)} R), so every trade from then on is left out: {int(e.cutoff.trades)} of {int(e.cutoff.of_trades)} trades, which made {signed(e.cutoff.r, 2)} R ({signed(e.cutoff.pts)} pts) together.</>
+                : <>In the optimisation period the {int(e.cutoff.trades)} of {int(e.cutoff.of_trades)} trades entered from then on made {signed(e.cutoff.r, 2)} R ({signed(e.cutoff.pts)} pts), so they are left out.</>}
+              {" "}The verification columns show what those hours did on unseen days. The other numbers in this report use the cut-off.</>
+            : <>No entry cut-off: no hour after the first one lost money in the optimisation period, so trades can open until the square-off.</>}
+        </div>
+      )}
+      {e.trigger_test && <TriggerTestTable rows={e.trigger_test} />}
       {rb && <RobustnessTable rb={rb} />}
 
       {e.stages && e.stages.length > 0 && (
@@ -632,8 +649,103 @@ function SetupSection({ setup, e, rb, rep, risk, studyId, symbol, onUse }: {
 
 /** Compact "key=value" list of where a candidate differs from the final pick. */
 function configDiff(c: Record<string, number>, final: Record<string, number>) {
-  const diff = Object.keys(c).filter((k) => c[k] !== final[k]).map((k) => `${k}=${c[k]}`);
+  // last_entry is set after the search (automatic cut-off), so it is not a difference between candidates
+  const diff = Object.keys(c).filter((k) => k !== "last_entry" && c[k] !== final[k]).map((k) => `${k}=${c[k]}`);
   return diff.length ? `differs from final: ${diff.join(", ")}` : "= final pick";
+}
+
+/** Optimisation / verification cells: trades, then R per trade and points (muted for optimisation). */
+function PeriodCells({ g, extra, muted }: { g?: { trades: number; expectancy_r?: number | null; net_pts?: number | null }; extra?: React.ReactNode; muted?: boolean }) {
+  const m = muted ? " muted" : "";
+  if (!g || !g.trades) return <><td className={`num${m}`}>0</td>{extra !== undefined && <td className={`num${m}`}>–</td>}<td className={`num${m}`}>–</td><td className={`num${m}`}>–</td></>;
+  return (
+    <>
+      <td className={`num${m}`}>{int(g.trades)}</td>
+      {extra !== undefined && <td className={`num${m}`}>{extra}</td>}
+      <td className={`num ${muted ? "muted" : toneOf(g.expectancy_r)}`}>{signed(g.expectancy_r, 3)}</td>
+      <td className={`num ${muted ? "muted" : toneOf(g.net_pts)}`}>{signed(g.net_pts)}</td>
+    </>
+  );
+}
+
+function EntryTimeTable({ rows, cutoff }: { rows: { optimisation: Orb2EntryTimeRow[]; verification: Orb2EntryTimeRow[] }; cutoff: string | null }) {
+  const [kind, setKind] = useState<Orb2TradeKind>("all");
+  const keys = Array.from(new Set([...rows.optimisation, ...rows.verification].map((r) => `${r.from}–${r.to}`))).sort();
+  const find = (list: Orb2EntryTimeRow[], k: string) => list.find((r) => `${r.from}–${r.to}` === k);
+  const all = kind === "all";
+  const head = all ? ["Trades", "Reversals", "R / trade", "Points"] : ["Trades", "R / trade", "Points"];
+  const hasTypes = rows.optimisation.some((r) => r.by_type);
+  return (
+    <>
+      <h3 className="sect">Results by entry time{hasTypes && <KindFilter kind={kind} setKind={setKind} />}</h3>
+      <div className="table-wrap">
+        <table>
+          <thead>
+            <tr><th rowSpan={2}>Entered</th><th colSpan={head.length} className="num muted">Optimisation</th><th colSpan={head.length} className="num">Verification</th></tr>
+            <tr>{head.map((h) => <th key={`o${h}`} className="num muted">{h}</th>)}{head.map((h) => <th key={`v${h}`} className="num">{h}</th>)}</tr>
+          </thead>
+          <tbody>
+            {keys.map((k) => {
+              const ro = find(rows.optimisation, k), rv = find(rows.verification, k);
+              const o = entryRowFor(ro, kind), v = entryRowFor(rv, kind);
+              return (
+                <tr key={k} style={cutoff && k.slice(0, 5) >= cutoff ? { opacity: 0.55 } : undefined}>
+                  <td>{k}{cutoff && k.slice(0, 5) >= cutoff && <span className="pill fail" style={{ marginLeft: 6 }}>cut</span>}</td>
+                  <PeriodCells g={o} extra={all ? (ro ? int(ro.reversals) : "–") : undefined} muted />
+                  <PeriodCells g={v} extra={all ? (rv ? int(rv.reversals) : "–") : undefined} />
+                </tr>
+              );
+            })}
+            {!keys.length && <tr><td colSpan={9} className="muted">No trades.</td></tr>}
+          </tbody>
+        </table>
+      </div>
+      <div className="sub">The chosen settings&apos; trades by the hour they were opened, before any entry cut-off. Hours marked &quot;cut&quot; are left out by the cut-off below.</div>
+    </>
+  );
+}
+
+function TriggerTestTable({ rows }: { rows: { optimisation: Orb2TriggerTestRow[]; verification: Orb2TriggerTestRow[] } }) {
+  const head = ["Reversals", "Win %", "R / trade", "Points", "Strategy R / trade"];
+  const cells = (z: Orb2TriggerTestRow | undefined, muted: boolean) => {
+    const m = muted ? "muted" : "";
+    const r = z?.reversal;
+    return (
+      <>
+        <td className={`num ${m}`}>{int(r?.trades ?? 0)}</td>
+        <td className={`num ${m}`}>{r?.trades ? num(r.win_rate) : "–"}</td>
+        <td className={`num ${muted ? m : toneOf(r?.expectancy_r)}`}>{r?.trades ? signed(r.expectancy_r, 3) : "–"}</td>
+        <td className={`num ${muted ? m : toneOf(r?.net_pts)}`}>{r?.trades ? signed(r.net_pts) : "–"}</td>
+        <td className={`num ${muted ? m : toneOf(z?.all.expectancy_r)}`}>{z?.all.trades ? signed(z.all.expectancy_r, 3) : "–"}</td>
+      </>
+    );
+  };
+  return (
+    <>
+      <h3 className="sect">Consolidation length test</h3>
+      <div className="table-wrap">
+        <table>
+          <thead>
+            <tr><th rowSpan={2}>Consolidation</th><th colSpan={5} className="num muted">Optimisation</th><th colSpan={5} className="num">Verification</th></tr>
+            <tr>{head.map((h) => <th key={`o${h}`} className="num muted">{h}</th>)}{head.map((h) => <th key={`v${h}`} className="num">{h}</th>)}</tr>
+          </thead>
+          <tbody>
+            {rows.optimisation.map((z, i) => (
+              <tr key={z.trigger} style={z.yours ? { fontWeight: 600 } : undefined}>
+                <td>{z.label}{z.yours && <span className="muted"> (chosen)</span>}</td>
+                {cells(z, true)}
+                {cells(rows.verification[i], false)}
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+      <div className="sub">
+        The chosen settings re-run with only the consolidation length changed. Under ~30 reversal trades is too few to judge a length.
+        Judge them on the optimisation columns: choosing from the verification columns would make the verification no longer blind.
+      </div>
+    </>
+  );
 }
 
 function RegimeTable({ e }: { e: Orb2SetupReport }) {
@@ -713,11 +825,12 @@ function EquityAndTrades({ studyId, symbol, setup, verifyStart, configs }: {
   configs: Record<string, Record<string, number> | null | undefined>;
 }) {
   const [period, setPeriod] = useState<"" | "optimisation" | "verification">("");
+  const [kind, setKind] = useState<Orb2TradeKind>("all");
   const [page, setPage] = useState(0);
   const [sel, setSel] = useState(0);              // row on this page drawn below the table; -1 = last row (after "Prev" across pages)
   const per = 50;
-  useEffect(() => { setPage(0); setSel(0); }, [setup, period, symbol, studyId]);
-  const q = `/api/orb2/studies/${studyId}/trades?symbol=${encodeURIComponent(symbol)}&setup=${setup}&limit=${per}&offset=${page * per}${period ? `&period=${period}` : ""}`;
+  useEffect(() => { setPage(0); setSel(0); }, [setup, period, kind, symbol, studyId]);
+  const q = `/api/orb2/studies/${studyId}/trades?symbol=${encodeURIComponent(symbol)}&setup=${setup}&limit=${per}&offset=${page * per}${period ? `&period=${period}` : ""}${kind !== "all" ? `&kind=${kind}` : ""}`;
   const t = usePoll<Orb2Trades>(q, 600000);
   const equity = useMemo(() => (t.data?.equity || []).map(([d, p, c, n]) => [d, p, c, n] as [string, number, number, number]), [t.data]);
   const pages = Math.max(1, Math.ceil((t.data?.total || 0) / per));
@@ -731,7 +844,7 @@ function EquityAndTrades({ studyId, symbol, setup, verifyStart, configs }: {
 
   return (
     <>
-      <h3 className="sect">Cumulative points <span className="muted" style={{ fontWeight: 400 }}>· per share, one position at a time</span></h3>
+      <h3 className="sect">Cumulative points <span className="muted" style={{ fontWeight: 400 }}>· per share, one position at a time{kind !== "all" ? ` · ${kind} trades only` : ""}</span></h3>
       <EquityChart data={equity} unit="pts" marker={{ date: verifyStart, label: "verification →" }} />
 
       <h3 className="sect">
@@ -741,6 +854,7 @@ function EquityAndTrades({ studyId, symbol, setup, verifyStart, configs }: {
             <button key={p || "all"} className={period === p ? "on" : ""} onClick={() => setPeriod(p)}>{p ? p[0].toUpperCase() + p.slice(1) : "All"}</button>
           ))}
         </span>
+        {setup === "orb" && <KindFilter kind={kind} setKind={setKind} />}
       </h3>
       <div className="table-wrap" style={{ maxHeight: 420 }}>
         <table>
@@ -761,7 +875,7 @@ function EquityAndTrades({ studyId, symbol, setup, verifyStart, configs }: {
                 <td>{r.entry_time}</td><td>{r.exit_time}</td>
                 <td className="num">{num(r.entry)}</td><td className="num muted">{num(r.stop)}</td><td className="num muted">{num(r.target)}</td>
                 <td className="num">{num(r.exit)}</td>
-                <td className="muted">{r.reason === "eod" ? `${symbol.startsWith("MCX:") ? "23:15" : "15:15"} close` : r.reason}{r.partial ? " · partial" : ""}</td>
+                <td className="muted">{r.reason === "eod" ? `${symbol.startsWith("MCX:") ? "23:15" : "15:15"} close` : r.reason === "reverse" ? "reversed" : r.reason}{r.partial ? " · partial" : ""}</td>
                 <td className={`num ${toneOf(r.pts)}`}>{signed(r.pts)}</td>
                 <td className={`num ${toneOf(r.r)}`}>{signed(r.r)}</td>
                 <td className="num muted">{num(r.mfe)}</td><td className="num muted">{num(r.mae)}</td>

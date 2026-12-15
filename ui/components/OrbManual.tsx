@@ -1,20 +1,20 @@
 "use client";
 
-// ORB Lab "Backtest my settings": the user's own settings of the ORB strategy (opening range breakout; reversal
-// trades to be re-added) on one stock, over all stored 1-minute data (or a date range). No optimisation and no hold-out period.
+// ORB Lab "Backtest my settings": the user's own settings of the ORB strategy (opening range breakout + reversal)
+// on one stock, over all stored 1-minute data (or a date range). No optimisation and no hold-out period.
 // Points and R, no brokerage.
 
 import { useEffect, useMemo, useRef, useState } from "react";
 import {
   api, post,
   type Orb2ManualField, type Orb2ManualResult, type Orb2ManualSchema, type Orb2ManualSetup, type Orb2Metrics,
-  type Orb2ParamValue, type Orb2Setup, type SectorMoney, type SectorPeriod,
+  type Orb2ParamValue, type Orb2Setup, type Orb2TradeKind, type SectorMoney, type SectorPeriod, entryRowFor,
 } from "@/lib/api";
 import { int, num } from "@/lib/format";
 import { useToast } from "@/components/Toast";
 import { EquityChart } from "@/components/Charts";
 import { TradeChart } from "@/components/TradeChart";
-import { LEG_LABEL, MetricsTable, REGIME_LABEL, SETUP_LABEL, SETUPS, pctv, pf, pointNote, shortTicker, signed, toneOf } from "@/components/orb2-shared";
+import { KindFilter, LEG_LABEL, MetricsTable, REGIME_LABEL, SETUP_LABEL, SETUPS, pctv, pf, pointNote, shortTicker, signed, toneOf } from "@/components/orb2-shared";
 
 /** Settings handed over from an optimiser report ("Use these settings"). `nonce` makes repeated clicks count. */
 export type ManualPreset = { symbol: string; setup: Orb2ManualSetup; values: Record<string, Orb2ParamValue>; source: string; nonce: number };
@@ -157,9 +157,11 @@ export default function OrbManual({ stocks, preset, defaultRisk }: {
         {(!schema || !values) && <fieldset><div className="sub">Loading {sk} settings…</div></fieldset>}
         {schema && values && (
           <fieldset>
-            <legend>ORB strategy: opening range breakout</legend>
-            <div className="sub">A 1-minute candle closing above the range high buys, below the range low sells, at that close. Each
-              trade is held to its stop, target or the square-off; then a new breakout can trade, within the daily limit.</div>
+            <legend>ORB strategy: opening range breakout + reversal</legend>
+            <div className="sub">Breakout: the day&apos;s first 1-minute close above the range high buys, below the range low sells, at
+              that close. Reversal: the breakout fails (a close back inside the range), price consolidates for &quot;Consolidation&quot; candles, and a
+              close beyond that box on the side opposite the breakout opens the opposite trade. At most one breakout and one
+              reversal a day; each trade is held to its stop, target or the square-off.</div>
             {schema[STRATEGY].groups.map((g) => (
               <div key={g.group}>
                 <div className="sub" style={{ fontWeight: 600, margin: "10px 0 2px" }}>{g.group}</div>
@@ -292,12 +294,14 @@ export function ManualResults({ res, view, setView, title, note }: {
   const showLeg = view === "combined" || r.trades.some((t) => t.setup === "reversal");  // breakout / reversal trades inside one run
   const cols = 15 + (showLeg ? 1 : 0) + (hasContract ? 1 : 0);
   const [page, setPage] = useState(0);
-  const [sel, setSel] = useState(0);                  // index into r.trades of the trade drawn below the table
-  useEffect(() => { setPage(0); setSel(0); }, [view, res]);
+  const [sel, setSel] = useState(0);                  // index into list of the trade drawn below the table
+  const [kind, setKind] = useState<Orb2TradeKind>("all");   // breakout / reversal filter (trades table, entry-time table)
+  useEffect(() => { setPage(0); setSel(0); }, [view, res, kind]);
+  const list = useMemo(() => (kind === "all" ? r.trades : r.trades.filter((t) => t.setup === kind)), [r.trades, kind]);
   const per = 50;
-  const pages = Math.max(1, Math.ceil(r.trades.length / per));
-  const rows = r.trades.slice(page * per, (page + 1) * per);
-  const picked = r.trades[Math.min(sel, r.trades.length - 1)];
+  const pages = Math.max(1, Math.ceil(list.length / per));
+  const rows = list.slice(page * per, (page + 1) * per);
+  const picked = list[Math.min(sel, list.length - 1)];
   const pick = (k: number) => { setSel(k); setPage(Math.floor(k / per)); };
   const tiles: [string, string, string][] = [
     ["Trades", int(s.trades), `${d.tradable_sessions} tradable sessions`],
@@ -324,7 +328,7 @@ export function ManualResults({ res, view, setView, title, note }: {
             </div>}
           </span>
         </h2>
-        {s.trades === 0 ? <div className="note">No trades with these settings in this period. Loosen a filter (volume, buffer, retests, entry window) and run again.</div> : (
+        {s.trades === 0 ? <div className="note">No trades with these settings in this period. Check the opening range and the entry cut-off, and run again.</div> : (
           <div className="kpis">
             {tiles.map(([l, v, sub]) => <div key={l} className="kpi"><div className="l">{l}</div><div className="v">{v}</div><div className="s">{sub}</div></div>)}
           </div>
@@ -402,8 +406,62 @@ export function ManualResults({ res, view, setView, title, note }: {
         </div>
       </div>
 
+      {(r.by_entry_time || r.trigger_test) && (
+        <div className="mini-tables" style={{ marginTop: 14 }}>
+          {r.by_entry_time && (
+            <div className="card" style={{ marginTop: 0 }}>
+              <h2>By entry time{showLeg && <KindFilter kind={kind} setKind={setKind} />}</h2>
+              <div className="table-wrap">
+                <table>
+                  <thead><tr><th>Entered</th><th className="num">Trades</th><th className="num">of which reversal</th><th className="num">Win %</th><th className="num">PF</th><th className="num">R / trade</th><th className="num">Points</th></tr></thead>
+                  <tbody>
+                    {r.by_entry_time.map((row) => ({ row, g: entryRowFor(row, kind) ?? { trades: 0 } })).map(({ row, g }) => (
+                      <tr key={row.from}>
+                        <td>{row.from}–{row.to}</td><td className="num">{int(g.trades)}</td><td className="num muted">{kind === "breakout" ? 0 : kind === "reversal" ? int(g.trades) : int(row.reversals)}</td>
+                        <td className="num">{num(g.win_rate)}</td><td className="num">{pf(g.profit_factor)}</td>
+                        <td className={`num ${toneOf(g.expectancy_r)}`}>{signed(g.expectancy_r, 3)}</td>
+                        <td className={`num ${toneOf(g.net_pts)}`}>{signed(g.net_pts)}</td>
+                      </tr>
+                    ))}
+                    {!r.by_entry_time.length && <tr><td colSpan={7} className="muted">No trades.</td></tr>}
+                  </tbody>
+                </table>
+              </div>
+              <div className="sub">Grouped by the hour the trade was opened. If late hours lose, trades taken late in the day are hurting the result.</div>
+            </div>
+          )}
+          {r.trigger_test && (
+            <div className="card" style={{ marginTop: 0 }}>
+              <h2>Consolidation length test</h2>
+              <div className="table-wrap">
+                <table>
+                  <thead>
+                    <tr><th rowSpan={2}>Consolidation</th><th colSpan={4} className="num">Reversal trades</th><th colSpan={2} className="num">Whole strategy</th></tr>
+                    <tr><th className="num">Trades</th><th className="num">Win %</th><th className="num">R / trade</th><th className="num">Points</th><th className="num">R / trade</th><th className="num">Points</th></tr>
+                  </thead>
+                  <tbody>
+                    {r.trigger_test.map((z) => (
+                      <tr key={z.trigger} style={z.yours ? { fontWeight: 600 } : undefined}>
+                        <td>{z.label}{z.yours && <span className="muted"> (yours)</span>}</td>
+                        <td className="num">{int(z.reversal.trades)}</td>
+                        <td className="num">{z.reversal.trades ? num(z.reversal.win_rate) : "–"}</td>
+                        <td className={`num ${toneOf(z.reversal.expectancy_r)}`}>{z.reversal.trades ? signed(z.reversal.expectancy_r, 3) : "–"}</td>
+                        <td className={`num ${toneOf(z.reversal.net_pts)}`}>{z.reversal.trades ? signed(z.reversal.net_pts) : "–"}</td>
+                        <td className={`num ${toneOf(z.all.expectancy_r)}`}>{signed(z.all.expectancy_r, 3)}</td>
+                        <td className={`num ${toneOf(z.all.net_pts)}`}>{signed(z.all.net_pts)}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+              <div className="sub">Your settings with only the consolidation length changed. Few reversal trades (under ~30) is not enough to judge a length.</div>
+            </div>
+          )}
+        </div>
+      )}
+
       <div className="card">
-        <h2>Trades · {SETUP_LABEL[view]}</h2>
+        <h2>Trades · {SETUP_LABEL[view]}{showLeg && <KindFilter kind={kind} setKind={setKind} />}</h2>
         <div className="table-wrap" style={{ maxHeight: 460 }}>
           <table>
             <thead>
@@ -416,13 +474,13 @@ export function ManualResults({ res, view, setView, title, note }: {
                 <tr key={`${t.day}-${t.entry_time}-${i}`} className={`pick ${page * per + i === sel ? "sel" : ""}`}
                   onClick={() => setSel(page * per + i)} title="Show this trade on the chart below">
                   <td>{t.day}</td>
-                  {showLeg && <td className="muted">{LEG_LABEL[t.setup] ?? t.setup}{t.kind === "stop-and-reverse" ? " · after stop" : ""}</td>}
+                  {showLeg && <td className="muted">{LEG_LABEL[t.setup] ?? t.setup}{t.setup === "reversal" && t.kind ? ` · ${t.kind}` : ""}</td>}
                   {hasContract && <td className="muted">{t.contract ? shortTicker(t.contract) : "–"}</td>}
                   <td className={t.side > 0 ? "up" : "down"}>{t.side > 0 ? "long" : "short"}</td>
                   <td>{t.entry_time}</td><td>{t.exit_time}</td>
                   <td className="num">{num(t.entry)}</td><td className="num muted">{num(t.stop)}</td><td className="num muted">{num(t.target)}</td>
                   <td className="num">{num(t.exit)}</td>
-                  <td className="muted">{t.reason === "eod" ? `${sq} close` : t.reason}{t.partial ? " · partial" : ""}</td>
+                  <td className="muted">{t.reason === "eod" ? `${sq} close` : t.reason === "reverse" ? "reversed" : t.reason}{t.partial ? " · partial" : ""}</td>
                   <td className={`num ${toneOf(t.pts)}`}>{signed(t.pts)}</td>
                   <td className={`num ${toneOf(t.r)}`}>{signed(t.r)}</td>
                   <td className="num muted">{num(t.mfe)}</td><td className="num muted">{num(t.mae)}</td>
@@ -434,7 +492,7 @@ export function ManualResults({ res, view, setView, title, note }: {
           </table>
         </div>
         <div className="pager">
-          <span>{int(r.trades.length)} trades · click a row to see it on the chart below · times are 1-minute bar starts (IST); exit time is the end of the exit bar</span>
+          <span>{int(list.length)}{kind !== "all" ? ` ${kind}` : ""} trades · click a row to see it on the chart below · times are 1-minute bar starts (IST); exit time is the end of the exit bar</span>
           <button className="small" disabled={page === 0} onClick={() => setPage(page - 1)}>Prev</button>
           <span>{page + 1} / {pages}</span>
           <button className="small" disabled={page + 1 >= pages} onClick={() => setPage(page + 1)}>Next</button>
@@ -445,10 +503,10 @@ export function ManualResults({ res, view, setView, title, note }: {
             trade={picked}
             sameDay={r.trades.filter((t) => t.day === picked.day)}
             config={res.results[(picked.setup in res.results ? picked.setup : view) as Orb2Setup]?.config ?? r.config}
-            title={`${LEG_LABEL[picked.setup] ?? picked.setup}${picked.kind === "stop-and-reverse" ? " (stop-and-reverse)" : picked.kind === "back inside" ? " (close back inside the range)" : ""}`}
-            position={`trade ${int(Math.min(sel, r.trades.length - 1) + 1)} of ${int(r.trades.length)}`}
+            title={`${LEG_LABEL[picked.setup] ?? picked.setup}${picked.setup === "reversal" && picked.kind ? ` (${picked.kind})` : ""}`}
+            position={`trade ${int(Math.min(sel, list.length - 1) + 1)} of ${int(list.length)}`}
             onPrev={sel > 0 ? () => pick(sel - 1) : undefined}
-            onNext={sel + 1 < r.trades.length ? () => pick(sel + 1) : undefined}
+            onNext={sel + 1 < list.length ? () => pick(sel + 1) : undefined}
           />
         )}
       </div>

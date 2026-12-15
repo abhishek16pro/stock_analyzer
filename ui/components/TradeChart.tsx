@@ -1,7 +1,8 @@
 "use client";
 
-// One trade drawn on its day's 1-minute candles: the opening range box (high / low), entry, stop-loss, target
-// and exit, plus the other trades of that day. Shown under the ORB Lab trades tables; click a row to change it.
+// One trade drawn on its day's 1-minute candles: the opening range box (high / low), entry, stop-loss, target and
+// exit, plus the other trades of that day. Reversal trades also mark the breakout they reverse and the consolidation box
+// whose break opened them (when known). Shown under the ORB Lab trades tables; click a row to change it.
 
 import { useEffect, useMemo, useState } from "react";
 import { api, type Orb2Session } from "@/lib/api";
@@ -22,6 +23,11 @@ export interface ChartTrade {
   pts: number;
   r: number;
   setup?: string | null;
+  break_time?: string | null;    // reversal: the day's breakout it reverses
+  kind?: string | null;          // "breakout" / "consolidation break"
+  cons_time?: string | null;     // reversal: first candle of the consolidation box
+  box_high?: number | null;
+  box_low?: number | null;
 }
 
 /** The setup's settings (engine keys); only or_start, or_min, buf_pct, part_pct, trail_pct, trail_after_pct are used.
@@ -82,7 +88,8 @@ export function TradeChart({ symbol, trade, sameDay, config, title, onPrev, onNe
   const BARS = ses.bars, SQUARE_OFF = ses.square_off_index;
   const barOf = (t: string) => mins(t) - open;
   const timeOf = (i: number) => hhmm(open + i);
-  const REASON: Record<string, string> = { stop: "stop-loss hit", target: "target hit", time: "time exit", eod: `closed at ${ses.square_off}` };
+  const REASON: Record<string, string> = { stop: "stop-loss hit", target: "target hit", time: "time exit", eod: `closed at ${ses.square_off}`,
+    reverse: "closed by the opposite reversal trade at the same close" };
   const rawStart = config?.or_start;
   const orStart = typeof rawStart === "string" && rawStart.includes(":") ? barOf(rawStart) : Math.max(0, Math.round(n(rawStart)) || 0);
   const orMin = Math.max(1, Math.round(n(config?.or_min)) || 15);
@@ -107,8 +114,8 @@ export function TradeChart({ symbol, trade, sameDay, config, title, onPrev, onNe
     const trigDn = buf > 0 && hasOR ? L * (1 - buf / 100) : NaN;
     const risk = trade.stop !== null ? Math.abs(trade.entry - trade.stop) : NaN;
     const partPx = trade.partial && partPct > 0 ? trade.entry * (1 + (trade.side * partPct) / 100) : NaN;
-    const vals = [...b.h, ...b.l, trade.entry, trade.exit, trade.stop, trade.target, trigUp, trigDn, partPx]
-      .filter((v): v is number => v !== null && Number.isFinite(v));
+    const vals = [...b.h, ...b.l, trade.entry, trade.exit, trade.stop, trade.target, trigUp, trigDn, partPx, trade.box_high, trade.box_low]
+      .filter((v): v is number => v !== null && v !== undefined && Number.isFinite(v));
     const lo = Math.min(...vals), hi = Math.max(...vals);
     const padY = (hi - lo) * 0.04 || 1;
     const yt = ticks(lo - padY, hi + padY, 6);
@@ -125,9 +132,20 @@ export function TradeChart({ symbol, trade, sameDay, config, title, onPrev, onNe
     return { b, H, L, hasOR, trigUp, trigDn, risk, partPx, yt, x0, xc, y, step, tickDigits, xTicks };
   }, [d, orStart, orMin, buf, partPct, trade, iw, ih, open, BARS]);
 
+  // reversal trades: mark the breakout candle they reverse (at its close)
+  const marks = useMemo(() => {
+    if (!geo || trade.setup !== "reversal" || !trade.break_time) return [];
+    const k = geo.b.i.indexOf(barOf(trade.break_time));
+    return k < 0 ? [] : [{ i: geo.b.i[k], v: geo.b.c[k], text: "breakout", below: trade.side > 0 }];
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [geo, trade]);
+
   const ei = barOf(trade.entry_time);
   const xi = Math.max(ei, barOf(trade.exit_time) - 1);         // exit_time is the end of the exit bar
   const long = trade.side > 0;
+  // reversal trades: the consolidation box (from its first candle to the candle before the break = the entry)
+  const box = trade.setup === "reversal" && trade.cons_time && trade.box_high != null && trade.box_low != null
+    ? { a: barOf(trade.cons_time), z: ei, hi: trade.box_high, lo: trade.box_low } : null;
 
   // right-hand price labels, nudged apart so they never overlap
   const labels = useMemo(() => {
@@ -165,6 +183,10 @@ export function TradeChart({ symbol, trade, sameDay, config, title, onPrev, onNe
     if (d?.contract) out.push(`Contract traded that day: ${d.contract.replace(/^MCX:/, "")} (continuous series).`);
     if (geo.hasOR) out.push(`Opening range ${timeOf(orStart)}–${timeOf(orStart + orMin)} (${orMin} min): high ${num(geo.H)}, low ${num(geo.L)}, ${num(geo.H - geo.L)} pts wide.`);
     if (buf > 0 && Number.isFinite(geo.trigUp)) out.push(`Buffer ${buf}% beyond the range puts the breakout triggers at ${num(geo.trigUp)} / ${num(geo.trigDn)}.`);
+    if (trade.setup === "reversal" && trade.break_time)
+      out.push(box
+        ? `Reversal of the ${trade.side < 0 ? "upside" : "downside"} breakout at ${trade.break_time}, which failed: price closed back inside the range at ${trade.cons_time}, consolidated between ${num(box.lo)} and ${num(box.hi)}, then closed ${long ? "above" : "below"} that box at ${trade.entry_time}.`
+        : `Reversal of the ${trade.side < 0 ? "upside" : "downside"} breakout at ${trade.break_time}, which failed${trade.kind ? ` (${trade.kind})` : ""}.`);
     out.push(`${trade.setup ? trade.setup[0].toUpperCase() + trade.setup.slice(1) + ": " : ""}${long ? "bought (long)" : "sold short"} at ${num(trade.entry)} on the ${trade.entry_time} candle.`);
     if (trade.stop !== null) out.push(`Stop-loss ${num(trade.stop)}: ${pctOf(geo.risk, trade.entry)} ${long ? "below" : "above"} entry (${num(geo.risk)} pts = 1R).`);
     if (trade.target !== null && Number.isFinite(geo.risk) && geo.risk > 0)
@@ -175,7 +197,7 @@ export function TradeChart({ symbol, trade, sameDay, config, title, onPrev, onNe
     out.push(`Exit ${num(trade.exit)} at ${trade.exit_time}: ${REASON[trade.reason] ?? trade.reason}. Result ${sgn(trade.pts)} pts (${sgn(trade.r)} R).`);
     return out;
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [geo, trade, orStart, orMin, buf, long, partPct, trailPct, trailAfter, d]);
+  }, [geo, trade, orStart, orMin, buf, long, partPct, trailPct, trailAfter, d, box]);
 
   const others = sameDay.filter((t) => !(t.entry_time === trade.entry_time && t.entry === trade.entry && (t.setup ?? "") === (trade.setup ?? "")));
   const h = geo && hover !== null ? hover : null;
@@ -201,6 +223,7 @@ export function TradeChart({ symbol, trade, sameDay, config, title, onPrev, onNe
         <span><i className="lg-tgt" />Target (reward zone)</span>
         <span><i className="lg-exit" />Exit</span>
         {Number.isFinite(geo?.trigUp ?? NaN) && <span><i className="lg-trig" />Breakout trigger (with buffer)</span>}
+        {box && <span><i className="lg-cons" />Consolidation box</span>}
       </div>
       <div ref={ref} className="chart">
         {err ? <div className="empty">Could not load the candles for {trade.day}: {err}</div> : !geo ? <div className="empty" style={{ height }}>Loading {trade.day}…</div> : (
@@ -229,6 +252,12 @@ export function TradeChart({ symbol, trade, sameDay, config, title, onPrev, onNe
             )}
             {Number.isFinite(geo.trigUp) && <line x1={geo.x0(orStart + orMin)} x2={PAD.l + iw} y1={geo.y(geo.trigUp)} y2={geo.y(geo.trigUp)} className="tc-trigline" />}
             {Number.isFinite(geo.trigDn) && <line x1={geo.x0(orStart + orMin)} x2={PAD.l + iw} y1={geo.y(geo.trigDn)} y2={geo.y(geo.trigDn)} className="tc-trigline" />}
+
+            {/* reversal: the consolidation box whose break opened the trade */}
+            {box && (
+              <rect x={geo.x0(box.a)} y={geo.y(box.hi)} width={Math.max(2, geo.x0(box.z) - geo.x0(box.a))}
+                height={Math.max(1, geo.y(box.lo) - geo.y(box.hi))} className="tc-consbox" />
+            )}
 
             {/* risk / reward zones for the selected trade, from entry to exit */}
             {trade.target !== null && (
@@ -271,6 +300,14 @@ export function TradeChart({ symbol, trade, sameDay, config, title, onPrev, onNe
                 </g>
               );
             })}
+
+            {/* reversal: the breakout it reverses */}
+            {marks.map((m) => (
+              <g key={m.text} className="tc-mark">
+                <circle cx={geo.xc(m.i)} cy={geo.y(m.v)} r={4} />
+                <text x={geo.xc(m.i)} y={geo.y(m.v) + (m.below ? 15 : -9)} textAnchor="middle">{m.text}</text>
+              </g>
+            ))}
 
             {/* the selected trade */}
             <line x1={geo.xc(ei)} y1={geo.y(trade.entry)} x2={geo.xc(xi)} y2={geo.y(trade.exit)} className="tc-path" />

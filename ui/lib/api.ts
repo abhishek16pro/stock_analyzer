@@ -142,7 +142,7 @@ export interface Orb2Metrics {
   avg_mfe_pts?: number | null;
   avg_mae_pts?: number | null;
   avg_risk_pts?: number | null;
-  exits?: Record<"stop" | "target" | "time" | "eod", number>;
+  exits?: Record<"stop" | "target" | "time" | "eod", number> & { reverse?: number };
   target_rate?: number | null;
   stop_rate?: number | null;
   planned_rr?: number | null;
@@ -209,6 +209,10 @@ export interface Orb2SetupReport extends Partial<PeriodPair> {
   tested_combinations?: number;
   stages?: { stage: number; combinations: number; name?: string; top: { config: Record<string, number>; score: number; trades: number; exp_r: number; pf: number; net_pts: number }[] }[];
   regimes?: { optimisation: Partial<Record<Orb2Regime, Orb2Metrics>>; verification: Partial<Record<Orb2Regime, Orb2Metrics>> };
+  by_entry_time?: { optimisation: Orb2EntryTimeRow[]; verification: Orb2EntryTimeRow[] };   // ORB studies run after this was added
+  trigger_test?: { optimisation: Orb2TriggerTestRow[]; verification: Orb2TriggerTestRow[] };
+  /** automatic entry cut-off: entries from `time` on lost money in the optimisation period (null = no cut-off) */
+  cutoff?: { time: string; trades: number; r: number; pts: number; of_trades: number; hour_trades?: number; hour_r?: number } | null;
   regime_filter?: PeriodPair & { allowed: Orb2Regime[]; rule: string };
   walk_forward?: { combined_test_windows: Orb2Metrics; folds: (Orb2Metrics & { fold: number; same_as_final?: boolean })[] };
   // breakout vs reversal trades inside the strategy ("orb"; older "combined" too)
@@ -262,7 +266,7 @@ export interface Orb2Trade {
   stop: number | null;
   target: number | null;
   exit: number;
-  reason: "stop" | "target" | "time" | "eod";
+  reason: "stop" | "target" | "time" | "eod" | "reverse";
   partial: boolean;
   pts: number;
   r: number;
@@ -304,8 +308,22 @@ export type Orb2ManualSchema = Record<Orb2ManualSetup, {
   defaults: Record<string, Orb2ParamValue>;
 }> & { session: Orb2Session };
 
-/** setup: "breakout" or "reversal" (which kind of trade inside the strategy); kind: "breakout", "back inside" or "stop-and-reverse". */
-export interface Orb2ManualTrade extends Omit<Orb2Trade, "period" | "source"> { setup: string; kind?: string | null }
+/** setup: "breakout" or "reversal" (which kind of trade inside the strategy); kind: "breakout" / "consolidation break" (older runs: the old reversal triggers). */
+type Orb2Slice = { trades: number; win_rate?: number | null; profit_factor?: number | null; expectancy_r?: number | null; net_pts?: number | null };
+export type Orb2TradeKind = "all" | "breakout" | "reversal";
+export interface Orb2EntryTimeRow extends Orb2Slice { from: string; to: string; reversals: number; by_type?: Record<"breakout" | "reversal", Orb2Slice> }
+/** One entry-time row for a trade-kind filter ("all" = the row itself). */
+export const entryRowFor = (r: Orb2EntryTimeRow | undefined, kind: Orb2TradeKind): Orb2Slice | undefined =>
+  !r ? undefined : kind === "all" ? r : r.by_type?.[kind];
+/** The same settings with each consolidation length; `trigger` = candles in the consolidation box. */
+export interface Orb2TriggerTestRow { trigger: number; label: string; yours: boolean; reversal: Orb2Slice; all: Orb2Slice }
+export interface Orb2ManualTrade extends Omit<Orb2Trade, "period" | "source"> {
+  setup: string; kind?: string | null;
+  break_time?: string | null;   // reversal trades: the breakout they reverse (chart)
+  cons_time?: string | null;    // reversal trades: first candle of the consolidation box
+  box_high?: number | null;
+  box_low?: number | null;
+}
 
 export interface Orb2ManualResult {
   symbol: string;
@@ -326,6 +344,8 @@ export interface Orb2ManualResult {
     config?: Record<string, Orb2ParamValue>;
     money?: Partial<Record<SectorPeriod, SectorMoney>>; // sector studies: return %, Rs, after costs
     by_setup?: Record<string, Orb2Metrics>;              // breakout vs reversal trades inside the strategy
+    by_entry_time?: Orb2EntryTimeRow[];                  // trades by clock hour of entry
+    trigger_test?: Orb2TriggerTestRow[];                 // the same settings with each consolidation length
   }>>;
   cost_pct?: number;                     // round-trip costs taken off every trade (sector studies)
   capital?: number | null;               // Rs per trade (sector studies)
