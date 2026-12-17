@@ -210,7 +210,6 @@ export interface Orb2SetupReport extends Partial<PeriodPair> {
   stages?: { stage: number; combinations: number; name?: string; top: { config: Record<string, number>; score: number; trades: number; exp_r: number; pf: number; net_pts: number }[] }[];
   regimes?: { optimisation: Partial<Record<Orb2Regime, Orb2Metrics>>; verification: Partial<Record<Orb2Regime, Orb2Metrics>> };
   by_entry_time?: { optimisation: Orb2EntryTimeRow[]; verification: Orb2EntryTimeRow[] };   // ORB studies run after this was added
-  trigger_test?: { optimisation: Orb2TriggerTestRow[]; verification: Orb2TriggerTestRow[] };
   /** automatic entry cut-off: entries from `time` on lost money in the optimisation period (null = no cut-off) */
   cutoff?: { time: string; trades: number; r: number; pts: number; of_trades: number; hour_trades?: number; hour_r?: number } | null;
   regime_filter?: PeriodPair & { allowed: Orb2Regime[]; rule: string };
@@ -315,12 +314,10 @@ export interface Orb2EntryTimeRow extends Orb2Slice { from: string; to: string; 
 /** One entry-time row for a trade-kind filter ("all" = the row itself). */
 export const entryRowFor = (r: Orb2EntryTimeRow | undefined, kind: Orb2TradeKind): Orb2Slice | undefined =>
   !r ? undefined : kind === "all" ? r : r.by_type?.[kind];
-/** The same settings with each consolidation length; `trigger` = candles in the consolidation box. */
-export interface Orb2TriggerTestRow { trigger: number; label: string; yours: boolean; reversal: Orb2Slice; all: Orb2Slice }
 export interface Orb2ManualTrade extends Omit<Orb2Trade, "period" | "source"> {
   setup: string; kind?: string | null;
   break_time?: string | null;   // reversal trades: the breakout they reverse (chart)
-  cons_time?: string | null;    // reversal trades: first candle of the consolidation box
+  cons_time?: string | null;    // reversal trades: start of the consolidation box (its first extreme)
   box_high?: number | null;
   box_low?: number | null;
 }
@@ -345,7 +342,6 @@ export interface Orb2ManualResult {
     money?: Partial<Record<SectorPeriod, SectorMoney>>; // sector studies: return %, Rs, after costs
     by_setup?: Record<string, Orb2Metrics>;              // breakout vs reversal trades inside the strategy
     by_entry_time?: Orb2EntryTimeRow[];                  // trades by clock hour of entry
-    trigger_test?: Orb2TriggerTestRow[];                 // the same settings with each consolidation length
   }>>;
   cost_pct?: number;                     // round-trip costs taken off every trade (sector studies)
   capital?: number | null;               // Rs per trade (sector studies)

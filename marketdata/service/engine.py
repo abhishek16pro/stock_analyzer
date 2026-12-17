@@ -38,6 +38,7 @@ AUTO_STREAM_WINDOW = (dtime(9, 0), dtime(15, 35))   # IST, weekdays
 MCX_STREAM_END = dtime(23, 59)                      # with an MCX subscription: MCX closes 23:30 / 23:55
 SYNC_AFTER = dtime(8, 30)                           # refresh symbol master each weekday after this (+ MCX top-up:
                                                     # MCX trades until 23:30/23:55, so its full day arrives next morning)
+OPTIONS_CHAIN_WINDOW = (dtime(15, 15), dtime(15, 28))   # Options Lab bid/ask snapshot, market still open
 EOD_AFTER = dtime(15, 45)                           # incremental backfill of everything + verify
 RECONNECT_AFTER_SEC = 90
 SCHEDULE_RETRY_SEC = 15 * 60                        # cooldown before re-trying a failed scheduled task
@@ -233,6 +234,13 @@ class Engine:
                        + (f"{res['mcx']} MCX futures" if "mcx" in res else f"MCX failed: {res.get('mcx_error')}")
                        + (f"; {n} commodities queued for top-up" if n else ""))
                 msg += self._swing_sync()
+                msg += self._options_sync()
+            elif kind == "options_chain":
+                from ..options import chain as opt_chain
+                with pg.connect() as conn:
+                    subs.set_setting(conn, "last_options_chain", now_ist().date().isoformat())
+                r = opt_chain.snapshot()
+                msg = f"option chain snapshot: {r['rows']} quotes, {r['stocks']} stocks"
             elif kind == "catchup":
                 with pg.connect() as conn:
                     n = subs.queue_backfill(conn, None, False, "downloaded")
@@ -278,6 +286,19 @@ class Engine:
         except Exception as exc:
             log.warning("Swing Lab universe sync failed: %s", exc)
             return f"; F&O universe sync failed: {exc}"
+
+    def _options_sync(self) -> str:
+        """Options Lab: load the bhavcopies published since the last run (only once its data was downloaded)."""
+        try:
+            from ..options import bhav
+            with pg.connect() as conn:
+                if not conn.execute("SELECT 1 FROM opt_bhav_log LIMIT 1").fetchone():
+                    return ""
+            r = bhav.download()
+            return f"; Options Lab bhavcopy +{r['days_loaded']} day(s)" if r["days_loaded"] else ""
+        except Exception as exc:
+            log.warning("Options Lab bhavcopy top-up failed: %s", exc)
+            return f"; Options Lab bhavcopy top-up failed: {exc}"
 
     def _swing_topup(self) -> str:
         """Swing Lab daily candles (only once the Swing Lab data was downloaded)."""
@@ -444,8 +465,12 @@ class Engine:
         with pg.connect() as conn:
             last_sync = subs.get_setting(conn, "last_sync")
             last_eod = subs.get_setting(conn, "last_eod")
+            last_chain = subs.get_setting(conn, "last_options_chain")
+            collecting = conn.execute("SELECT 1 FROM opt_chain_snapshots LIMIT 1").fetchone() is not None
         due = {"sync": now.time() >= SYNC_AFTER and last_sync != today,
-               "eod": now.time() >= EOD_AFTER and last_eod != today}
+               "eod": now.time() >= EOD_AFTER and last_eod != today,
+               "options_chain": collecting and last_chain != today
+                                and OPTIONS_CHAIN_WINDOW[0] <= now.time() <= OPTIONS_CHAIN_WINDOW[1]}
         for kind, is_due in due.items():
             if is_due and time.time() - self._sched_attempt.get(kind, 0) > SCHEDULE_RETRY_SEC:
                 self._sched_attempt[kind] = time.time()

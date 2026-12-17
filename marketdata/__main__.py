@@ -12,6 +12,7 @@
   sweep      optimise ORB parameters over a grid, in-sample / out-of-sample
   orb2       ORB v2 study: optimise every stock separately (walk-forward + last-3-month verification)
   swing      Swing Lab: F&O universe, daily data, quality report, pre-registered experiments
+  options    Options Lab: option data audit + download, stock-option swing strategy research
 
 The stocks to collect are the active rows of the `subscriptions` table (chosen in the UI).
 --symbols overrides that for one-off CLI runs.
@@ -328,7 +329,17 @@ def build_parser() -> argparse.ArgumentParser:
     s = sub.add_parser("swing", help="Swing Lab (F&O stocks, multi-day trend trades before expiry)")
     swing_cli.add_arguments(s)
     s.set_defaults(func=cmd_swing)
+
+    from .options import cli as options_cli
+    s = sub.add_parser("options", help="Options Lab (option data audit/download, long-call swing research)")
+    options_cli.add_arguments(s)
+    s.set_defaults(func=cmd_options)
     return p
+
+
+def cmd_options(args) -> int:
+    from .options import cli
+    return cli.run(args)
 
 
 def cmd_swing(args) -> int:

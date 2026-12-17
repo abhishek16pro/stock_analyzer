@@ -159,7 +159,7 @@ export default function OrbManual({ stocks, preset, defaultRisk }: {
           <fieldset>
             <legend>ORB strategy: opening range breakout + reversal</legend>
             <div className="sub">Breakout: the day&apos;s first 1-minute close above the range high buys, below the range low sells, at
-              that close. Reversal: the breakout fails (a close back inside the range), price consolidates for &quot;Consolidation&quot; candles, and a
+              that close. Reversal: after the breakout, a consolidation box is found automatically (inside or outside the range), and a
               close beyond that box on the side opposite the breakout opens the opposite trade. At most one breakout and one
               reversal a day; each trade is held to its stop, target or the square-off.</div>
             {schema[STRATEGY].groups.map((g) => (
@@ -406,7 +406,7 @@ export function ManualResults({ res, view, setView, title, note }: {
         </div>
       </div>
 
-      {(r.by_entry_time || r.trigger_test) && (
+      {r.by_entry_time && (
         <div className="mini-tables" style={{ marginTop: 14 }}>
           {r.by_entry_time && (
             <div className="card" style={{ marginTop: 0 }}>
@@ -428,33 +428,6 @@ export function ManualResults({ res, view, setView, title, note }: {
                 </table>
               </div>
               <div className="sub">Grouped by the hour the trade was opened. If late hours lose, trades taken late in the day are hurting the result.</div>
-            </div>
-          )}
-          {r.trigger_test && (
-            <div className="card" style={{ marginTop: 0 }}>
-              <h2>Consolidation length test</h2>
-              <div className="table-wrap">
-                <table>
-                  <thead>
-                    <tr><th rowSpan={2}>Consolidation</th><th colSpan={4} className="num">Reversal trades</th><th colSpan={2} className="num">Whole strategy</th></tr>
-                    <tr><th className="num">Trades</th><th className="num">Win %</th><th className="num">R / trade</th><th className="num">Points</th><th className="num">R / trade</th><th className="num">Points</th></tr>
-                  </thead>
-                  <tbody>
-                    {r.trigger_test.map((z) => (
-                      <tr key={z.trigger} style={z.yours ? { fontWeight: 600 } : undefined}>
-                        <td>{z.label}{z.yours && <span className="muted"> (yours)</span>}</td>
-                        <td className="num">{int(z.reversal.trades)}</td>
-                        <td className="num">{z.reversal.trades ? num(z.reversal.win_rate) : "–"}</td>
-                        <td className={`num ${toneOf(z.reversal.expectancy_r)}`}>{z.reversal.trades ? signed(z.reversal.expectancy_r, 3) : "–"}</td>
-                        <td className={`num ${toneOf(z.reversal.net_pts)}`}>{z.reversal.trades ? signed(z.reversal.net_pts) : "–"}</td>
-                        <td className={`num ${toneOf(z.all.expectancy_r)}`}>{signed(z.all.expectancy_r, 3)}</td>
-                        <td className={`num ${toneOf(z.all.net_pts)}`}>{signed(z.all.net_pts)}</td>
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
-              </div>
-              <div className="sub">Your settings with only the consolidation length changed. Few reversal trades (under ~30) is not enough to judge a length.</div>
             </div>
           )}
         </div>

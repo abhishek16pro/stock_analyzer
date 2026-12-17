@@ -319,3 +319,148 @@ CREATE TABLE IF NOT EXISTS swing_trades (
     score      DOUBLE PRECISION,
     PRIMARY KEY (exp_id, period, seq)
 );
+
+-- Options Lab (marketdata/options) --------------------------------------------------------------------------
+-- Daily OHLC / contracts / OI of NSE stock options from the official F&O bhavcopy (Fyers serves no expired
+-- contracts). Kept: the two nearest expiries per stock, strikes within OPTION_BAND of the underlying, and only rows
+-- with contracts traded or open interest. A row with contracts = 0 is NOT a tradable bar (its close is stale).
+CREATE TABLE IF NOT EXISTS opt_eod (
+    trade_date DATE     NOT NULL,
+    symbol     TEXT     NOT NULL,          -- today's ticker, NSE:XYZ-EQ (renames followed)
+    expiry     DATE     NOT NULL,
+    strike     REAL     NOT NULL,
+    opt_type   CHAR(2)  NOT NULL,          -- CE | PE
+    open       REAL     NOT NULL,          -- 0 when nothing traded
+    high       REAL     NOT NULL,
+    low        REAL     NOT NULL,
+    close      REAL     NOT NULL,          -- NSE closing price (stale when contracts = 0)
+    settle     REAL,
+    contracts  INTEGER  NOT NULL,          -- number of contracts (lots) traded
+    oi         BIGINT   NOT NULL,          -- open interest, shares
+    PRIMARY KEY (symbol, trade_date, expiry, strike, opt_type)
+);
+CREATE INDEX IF NOT EXISTS opt_eod_day ON opt_eod (trade_date);
+-- Per stock and day: near-month futures close, the underlying (spot) price used to pick strikes, and the lot size.
+CREATE TABLE IF NOT EXISTS opt_underlying (
+    trade_date  DATE   NOT NULL,
+    symbol      TEXT   NOT NULL,
+    nse_symbol  TEXT   NOT NULL,
+    fut_expiry  DATE,
+    fut_close   REAL,
+    spot        REAL,                       -- UndrlygPric (UDiFF) or futures close discounted for carry (older files)
+    spot_source TEXT,                       -- bhav | fut_carry
+    lot_size    INTEGER,
+    lot_source  TEXT,                       -- bhav | inferred (old files: futures value / (contracts x price))
+    PRIMARY KEY (symbol, trade_date)
+);
+CREATE TABLE IF NOT EXISTS opt_bhav_log (
+    trade_date DATE PRIMARY KEY,
+    status     TEXT NOT NULL,               -- ok | missing
+    rows       INTEGER NOT NULL DEFAULT 0,
+    loaded_at  TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+-- Live option-chain snapshots from Fyers (bid/ask exist only from the day collection starts).
+CREATE TABLE IF NOT EXISTS opt_chain_snapshots (
+    snap_ts    TIMESTAMPTZ NOT NULL,
+    symbol     TEXT     NOT NULL,           -- underlying NSE:XYZ-EQ
+    option     TEXT     NOT NULL,           -- NSE:XYZ26DEC1250CE
+    expiry     DATE     NOT NULL,
+    strike     REAL     NOT NULL,
+    opt_type   CHAR(2)  NOT NULL,
+    spot       REAL,
+    ltp        REAL,
+    bid        REAL,
+    ask        REAL,
+    volume     BIGINT,
+    oi         BIGINT,
+    PRIMARY KEY (snap_ts, option)
+);
+CREATE INDEX IF NOT EXISTS opt_chain_symbol ON opt_chain_snapshots (symbol, snap_ts);
+-- Industry of each stock (NIFTY 500 list from niftyindices.com: today's classification, not point in time).
+CREATE TABLE IF NOT EXISTS opt_sectors (
+    symbol     TEXT PRIMARY KEY,
+    industry   TEXT NOT NULL,
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE TABLE IF NOT EXISTS opt_audits (
+    id         BIGSERIAL   PRIMARY KEY,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    report     JSONB       NOT NULL
+);
+-- Every experiment is kept (accepted or rejected). Test (2025) and holdout periods are scored at most once.
+CREATE TABLE IF NOT EXISTS opt_experiments (
+    id           TEXT        PRIMARY KEY,   -- OPT-0001
+    created_at   TIMESTAMPTZ NOT NULL DEFAULT now(),
+    strategy     TEXT        NOT NULL,
+    kind         TEXT        NOT NULL,      -- baseline | search | manual
+    parent_id    TEXT,
+    change       TEXT,                      -- the one component changed vs the parent
+    spec         JSONB       NOT NULL,
+    spec_hash    TEXT        NOT NULL,
+    code_version TEXT,
+    status       TEXT        NOT NULL DEFAULT 'running',   -- running | done | error
+    error        TEXT,
+    results      JSONB,                     -- train + validation reports
+    decision     TEXT,                      -- accepted | rejected | baseline
+    reason       TEXT,
+    test_report  JSONB,                     -- out-of-sample test period, written once
+    test_at      TIMESTAMPTZ,
+    holdout_report JSONB,                   -- latest unseen period, written once
+    holdout_at   TIMESTAMPTZ,
+    walkforward  JSONB
+);
+CREATE TABLE IF NOT EXISTS opt_trades (
+    exp_id      TEXT     NOT NULL REFERENCES opt_experiments (id) ON DELETE CASCADE,
+    period      TEXT     NOT NULL,          -- train | validation | test | holdout
+    seq         INTEGER  NOT NULL,
+    symbol      TEXT     NOT NULL,
+    signal_day  DATE     NOT NULL,
+    entry_day   DATE     NOT NULL,
+    exit_day    DATE     NOT NULL,
+    expiry      DATE     NOT NULL,
+    strike      REAL     NOT NULL,
+    opt_type    CHAR(2)  NOT NULL,
+    lots        INTEGER  NOT NULL,
+    lot_size    INTEGER  NOT NULL,
+    entry_px    REAL     NOT NULL,
+    exit_px     REAL     NOT NULL,
+    gross_rs    REAL     NOT NULL,
+    cost_rs     REAL     NOT NULL,
+    net_rs      REAL     NOT NULL,
+    ret_pct     REAL     NOT NULL,          -- net / premium paid
+    und_ret_pct REAL,                       -- the stock over the same holding period
+    sessions    INTEGER  NOT NULL,
+    reason      TEXT     NOT NULL,
+    regime      TEXT,
+    sector      TEXT,
+    PRIMARY KEY (exp_id, period, seq)
+);
+-- Expired (and live) F&O candles from Fyers' Expired F&O Data API (fno_historical_data; NSE from Oct 2018).
+-- volume is in SHARES (contracts x lot), unlike opt_eod.contracts. Greeks are null on some bars.
+CREATE TABLE IF NOT EXISTS opt_fyers_bars (
+    fy_symbol  TEXT        NOT NULL,        -- NSE:RELIANCE25DEC1560CE (the ticker as it was then)
+    resolution TEXT        NOT NULL,        -- 1D | 60 | 15 | 5 | 1 ...
+    ts         TIMESTAMPTZ NOT NULL,        -- bar start
+    open REAL, high REAL, low REAL, close REAL,
+    volume     BIGINT,
+    oi         BIGINT,
+    iv REAL, delta REAL, gamma REAL, theta REAL, vega REAL,
+    PRIMARY KEY (fy_symbol, resolution, ts)
+);
+CREATE TABLE IF NOT EXISTS opt_fyers_log (
+    fy_symbol  TEXT        NOT NULL,
+    resolution TEXT        NOT NULL,
+    range_from DATE        NOT NULL,
+    range_to   DATE        NOT NULL,
+    status     TEXT        NOT NULL,        -- ok | no_data | error
+    bars       INTEGER     NOT NULL DEFAULT 0,
+    message    TEXT,
+    fetched_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    PRIMARY KEY (fy_symbol, resolution, range_from, range_to)
+);
+CREATE TABLE IF NOT EXISTS opt_fyers_checks (
+    id         BIGSERIAL   PRIMARY KEY,
+    kind       TEXT        NOT NULL,        -- crosscheck | execution
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    report     JSONB       NOT NULL
+);

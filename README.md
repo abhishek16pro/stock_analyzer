@@ -53,6 +53,7 @@ Then open <http://localhost:3000>:
 - **Verify**: data-quality checks and their latest results.
 - **Logs**: the service log.
 - **Settings**: Fyers credentials, saved in Postgres (`app_settings`), not in `.env`.
+- **Options Lab**: stock-option (CALL) swing strategies backtested on real historical option prices, with a data audit, an experiment loop and walk-forward validation. See [OPTIONS_LAB.md](OPTIONS_LAB.md).
 
 Both servers listen on 127.0.0.1 only. The API also rejects non-localhost `Host` headers and any change that lacks the UI's custom header, which blocks cross-site requests.
 
@@ -87,6 +88,8 @@ Step-by-step (Python venv + npm, both kept running by PM2, UI on port 9000): see
 | `backtest [--universe "NIFTY 50"] [--param key=value ...] [--start] [--end]` | One ORB backtest; stored like UI runs. |
 | `sweep [--grid orb-coarse\|file.json] [--split YYYY-MM-DD] [--param ...]` | Parameter optimisation, in-sample / out-of-sample. |
 | `orb2 --universe "NIFTY 50" \| --symbols NSE:INFY-EQ [--verify-months 3] [--name ..]` | ORB v2 per-stock study (same as the ORB Lab tab); prints one line per stock. |
+| `swing <action>` | Swing Lab (see [SWING_LAB.md](SWING_LAB.md)). |
+| `options <action>` | Options Lab: option data audit + download (NSE bhavcopy, Fyers chain snapshots), long-call swing research (see [OPTIONS_LAB.md](OPTIONS_LAB.md)). |
 
 History depth, resolutions and Redis caps are in `config/settings.yaml`.
 
@@ -109,7 +112,7 @@ ORB rules:
 2. **Breakout.** The first close (or wick) beyond the range.
 3. **Trade 1.** Enter at once, or after a retest (`entry_mode`).
 4. **Retest.** If price retests the level and continues, the trade is kept.
-5. **Reversal.** If the breakout fails (a close back inside the range), price consolidates for a few candles; a close beyond that box on the side opposite the breakout opens trade 2 the other way, with its own stop and target.
+5. **Reversal.** After the breakout, a consolidation box is found automatically (Darvas rule), inside or outside the range; a close beyond that box on the side opposite the breakout opens trade 2 the other way, with its own stop and target.
 6. **Square-off.** Everything still open is closed at `square_off`.
 
 Fills are conservative:
@@ -124,20 +127,20 @@ Sweeps write `backtest_sweeps` and `backtest_sweep_results`. Each combination is
 
 ## ORB Lab: ORB v2 per-stock optimisation (UI: ORB Lab tab)
 
-ORB v2 lives in `marketdata/backtest/orb2/`. It is **one strategy** (`unified.py`, setup key `orb`): **opening range breakout + reversal**. Breakout: the day's first 1-minute close beyond the range high / low is entered at that close (no buffer, volume, pullback, confirmation, chase or direction filters). Reversal: when that breakout fails (a close back inside the range), that candle and the next form a consolidation box of `cons_bars` candles (picked per stock by the optimiser); the first close beyond the box on the side opposite the breakout opens the opposite trade at that close, closing the breakout if still open (a close back beyond the range on the breakout side cancels the box). At most one breakout and one reversal a day, one position at a time, and an entry cut-off (`last_entry`) set by the optimiser at the first entry hour that lost money in the optimisation period (`optimize.auto_cutoff`; otherwise new trades until the square-off). Every trade exits at its stop-loss, its target or the square-off (no partial booking, break-even, trailing stop or time exit). Breakout and reversal trades have their own stop and target %. **Every distance in its rules is a % of price** (stop and target % from entry): no ATR, points or candle-based stops. It leaves the original ORB (`orb.py`) unchanged; that original is the baseline every report compares against. Each stock is optimised and reported **on its own**: no table or chart adds trades up across stocks. Results are in **price points per share and R** (multiples of the planned risk), with no brokerage.
+ORB v2 lives in `marketdata/backtest/orb2/`. It is **one strategy** (`unified.py`, setup key `orb`): **opening range breakout + reversal**. Breakout: the day's first 1-minute close beyond the range high / low is entered at that close (no buffer, volume, pullback, confirmation, chase or direction filters). Reversal: from the breakout candle on, a consolidation box is found automatically with the Darvas box rule (top = highest high, confirmed by 3 candles without a higher high; bottom = lowest low after it, confirmed by 3 candles without a lower low; the mirror after a sell breakout), wherever it forms, inside or outside the opening range; the first close beyond the box on the side opposite the breakout opens the opposite trade at that close, closing the breakout if still open (a close beyond the box on the breakout side starts a new box). At most one breakout and one reversal a day, one position at a time, and an entry cut-off (`last_entry`) set by the optimiser at the first entry hour that lost money in the optimisation period (`optimize.auto_cutoff`; otherwise new trades until the square-off). Every trade exits at its stop-loss, its target or the square-off (no partial booking, break-even, trailing stop or time exit). Breakout and reversal trades have their own stop and target %. **Every distance in its rules is a % of price** (stop and target % from entry): no ATR, points or candle-based stops. It leaves the original ORB (`orb.py`) unchanged; that original is the baseline every report compares against. Each stock is optimised and reported **on its own**: no table or chart adds trades up across stocks. Results are in **price points per share and R** (multiples of the planned risk), with no brokerage.
 
 | File | Role |
 |---|---|
 | `features.py` | Causal features per minute: ATR14 / ADR20 from earlier days (warm-up and the report's typical day range only; no rule uses ATR), running high/low, cumulative volume, efficiency ratio, volatility ratio, swing highs/lows. |
 | `regime.py` | Regime at each minute, ranked against the same stock at the same minute over the last 60 sessions: high volatility (top 25 % range expansion), trending (top 33 % efficiency), otherwise sideways. |
-| `unified.py` | **The strategy**: opening range breakout (first close beyond the range) + reversal when it fails (close back inside, consolidation box of `cons_bars` candles, close beyond the box opposite the breakout), one trade at a time, optional entry cut-off (0 = none); exits at stop, target or square-off. Trades carry `leg` (0 breakout, 1 reversal), `kind` (0 breakout, 1 consolidation break), `breakout_t`, `cons_t`, `box_high` / `box_low`. |
+| `unified.py` | **The strategy**: opening range breakout (first close beyond the range) + reversal when it fails (automatic Darvas consolidation box after the breakout, close beyond it opposite the breakout), one trade at a time, optional entry cut-off (0 = none); exits at stop, target or square-off. Trades carry `leg` (0 breakout, 1 reversal), `kind` (0 breakout, 1 consolidation break), `breakout_t`, `cons_t`, `box_high` / `box_low`. |
 | `engine.py` | Position book shared by all setups: stop/target/partial/break-even/trailing/time exit (all %), square-off 15:15. Same conservative fills as v1 (stop wins ties, gaps fill at the open, trailing moves from the next bar). |
 | `breakout.py` | (older studies) Breakout continuation alone: range length, trigger (close / wick / N closes), buffer, entry (immediate, pullback), volume and distance filters, stop and target in % from entry, management, max trades per day. |
 | `reversal.py` | (older studies) Reversal after a failed breakout alone: minimum excursion, retests, failure back inside the range, rejection candle, stop and target in % from entry. |
 | `combined.py` | (older studies) Merge of the two separate setups. |
 | `metrics.py` | Statistics (win rate, points, payoff, PF, expectancy R with a 90 % bootstrap range, drawdown, streaks, MFE/MAE, exits, half-Kelly) and the selection score. |
-| `checks.py` | Extra checks under ORB results (Optimise report and Backtest my settings): trades by entry hour, and the consolidation length test (same settings, each box length). |
-| `optimize.py` | Staged optimisation per stock: ORB = (1) opening range, (2) breakout stop × target, (3) consolidation length, (4) reversal stop × target, then the automatic entry cut-off (`auto_cutoff`, on the optimisation / fold training days only); the older setups have their own stages. Score = t-statistic of daily R minus a drawdown penalty, averaged with neighbouring settings. Builds report sections A–F and the v1 baseline. |
+| `checks.py` | Extra checks under ORB results (Optimise report and Backtest my settings): trades by entry hour. |
+| `optimize.py` | Staged optimisation per stock: ORB = (1) opening range, (2) breakout stop × target, (3) reversal stop × target, then the automatic entry cut-off (`auto_cutoff`, on the optimisation / fold training days only); the older setups have their own stages. Score = t-statistic of daily R minus a drawdown penalty, averaged with neighbouring settings. Builds report sections A–F and the v1 baseline. |
 | `study.py` | `StudyManager`: one study at a time, stocks in a process pool; results in `orb2_studies`, `orb2_reports`, `orb2_trades`; every tested combination in `data/orb2/study_<id>/<symbol>.json.gz`. |
 
 Periods:

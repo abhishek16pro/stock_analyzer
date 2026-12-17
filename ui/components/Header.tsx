@@ -10,6 +10,7 @@ const NAV = [
   { href: "/instruments", label: "Select stocks" },
   { href: "/orb-lab", label: "ORB Lab" },
   { href: "/swing-lab", label: "Swing Lab" },
+  { href: "/options-lab", label: "Options Lab" },
   { href: "/verify", label: "Verify" },
   { href: "/logs", label: "Logs" },
   { href: "/settings", label: "Settings" },

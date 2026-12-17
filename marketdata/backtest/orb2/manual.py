@@ -81,14 +81,10 @@ ORB_FIELDS = [
     ]},
     *_stop_target(),
     {"group": "Reversal trades", "fields": [
-        _f("cons_bars", "Consolidation (candles)", "The breakout fails when a candle closes back inside the "
-           "range. That candle and the next ones, this many in all, form the consolidation box (highest high, lowest "
-           "low). The first close beyond the box on the side opposite the breakout opens the reversal trade at that "
-           "close (an open breakout trade is closed there). A close back beyond the range on the breakout side cancels "
-           "the box. No reversal if the breakout reached its target. The optimiser tries 3, 5, 10, 15 and 20.",
-           kind="int", lo=1, hi=un.CONS_MAX, step=1, unit="candles"),
-        _f("rev_sl_pct", "Reversal stop-loss (% from entry)", "Reversal trades: the stop is this % away from the entry "
-           "price.", lo=0.01, hi=20, step=0.05, unit="%"),
+        _f("rev_sl_pct", "Reversal stop-loss (% from entry)", "Reversal trades open when, after the breakout, price "
+           "forms a consolidation box (found automatically, inside or outside the range) and closes beyond it on the "
+           "side opposite the breakout. The stop is this % away from the entry price.", lo=0.01, hi=20, step=0.05,
+           unit="%"),
         _f("rev_tgt_pct", "Reversal target (% from entry)", "Reversal trades: profit target this % away from the entry "
            "price. Exits at the stop-loss, the target or {sq}, whichever comes first.", lo=0.01, hi=50, step=0.05,
            unit="%"),
@@ -226,7 +222,7 @@ def _trades_out(t: dict, setup: str, session: Session = NSE) -> list[dict]:
             "mfe": _num(t["mfe"][i]), "mae": _num(t["mae"][i]),
             "regime": rg.REGIMES[int(rv_)] if np.isfinite(rv_) else None,
             "break_time": _bar_time(t, "breakout_t", i, session),
-            "cons_time": _bar_time(t, "cons_t", i, session),     # reversals: the consolidation box (chart)
+            "cons_time": _bar_time(t, "cons_t", i, session),     # reversals: start of the consolidation box (chart)
             "box_high": _num(t["box_high"][i]) if "box_high" in t else None,
             "box_low": _num(t["box_low"][i]) if "box_low" in t else None,
         })
@@ -271,10 +267,6 @@ def _months(t: dict) -> list[dict]:
 
 def _by_entry_time(t: dict, session: Session, first_bar: int = 0) -> list[dict]:
     return checks.by_entry_time(t, session, first_bar)
-
-
-def _trigger_test(b, f, cfg: dict, in_range: np.ndarray, regime_kw: dict, cost_pct: float) -> list[dict]:
-    return checks.trigger_test(b, f, cfg, {"all": in_range}, regime_kw, cost_pct)["all"]
 
 
 def day_chart(symbol: str, day: date) -> dict:
@@ -360,8 +352,6 @@ def run(symbol: str, configs: dict[str, dict], risk_amount: float = 1000.0,
                 ver = t["date"] >= data.date_to_ordinal(split)
                 m["optimisation"], m["verification"] = money(t, ~ver, capital), money(t, ver, capital)
             results[name]["money"] = m
-        if name == "orb" and name in configs:
-            results[name]["trigger_test"] = _trigger_test(b, f, configs[name], in_range, rk, cost_pct)
         if name in configs:
             results[name]["rules"] = op.describe(name, configs[name], ses, float(b.avg_price))
             results[name]["config"] = {fd["key"]: _public_value(fd, configs[name][fd["key"]], ses)

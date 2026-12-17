@@ -3,7 +3,7 @@
 ORB Lab tests **one strategy** on the **opening range** (the high and low of the first minutes after 09:15) and picks the best settings for **each stock on its own**. The strategy has two kinds of trade on the same range:
 
 - **Breakout trade:** the day's **first** break of the range, traded in the same direction.
-- **Reversal trade:** if that breakout **fails** (price closes back inside the range), price **consolidates** for a few candles, and the opposite trade opens when price breaks out of that consolidation on the side **opposite** the breakout. The consolidation length (section 2.3) is picked by the optimiser for each stock.
+- **Reversal trade:** after the breakout, price usually stalls in a **consolidation box**. The box is found automatically (no setting) and can sit inside or outside the opening range. When price closes out of the box on the side **opposite** the breakout, the opposite trade opens.
 
 So a day has at most **one breakout and one reversal**, one trade at a time. Each trade is held until its stop-loss, its target or the square-off. New trades can open until the square-off, unless the optimiser finds an hour from which trades lost money; then it stops new trades from that hour (the **automatic cut-off**, section 2.4). Section 1 shows how a day plays out.
 
@@ -32,12 +32,15 @@ Example: a range of 99.5–100.5, breakout stop 0.25%. A break below the range i
 
 1. **Breakout (first break of the day).** A 1-minute candle closes above 100.5 at 100.8, so the strategy **buys** at 100.8 (stop 100.55). A wick above 100.5 that closes at or below it is not a breakout. A first close below 99.5 **sells** instead. Later breaks of the day are not breakout trades.
 2. **The breakout works:** it reaches its target. The day is done; no reversal.
-3. **The breakout fails:** a candle closes back inside the range, e.g. at 100.4.
-4. **Consolidation:** that candle and the next ones, `cons_bars` candles in all (say 3), form the **consolidation box**: their highest high and lowest low, e.g. 100.2–100.65.
-   - If a candle closes back above the range high (100.5) while the box forms or afterwards, the breakout is working again: the box is cancelled and the strategy waits for the next close back inside, which starts a new box.
-   - Candles that stay inside the box change nothing; the strategy keeps waiting.
-5. **Reversal:** the first candle after the box that closes **below the box low** (100.2), e.g. at 100.1, **sells** at 100.1. If the buy is still open, it is closed at the same close (reason "reversed"). A break above the box is not traded.
-6. The reversal trade is held until its own stop-loss, target or 15:15. Nothing more is traded that day.
+3. **Consolidation box, found automatically** (the classic *Darvas box* rule, 3 candles; nothing to set). It starts at the breakout candle and does not care where the opening range is:
+   - **Box top:** the highest high since the breakout (101.0 on the breakout candle, say). It is confirmed when **3 candles in a row** fail to make a higher high. A higher high restarts the count from that candle.
+   - **Box bottom:** the lowest low after the top (100.7, say). It is confirmed when **3 candles in a row**, counted from that low, fail to go lower. A high above the top before then starts the box again.
+   - The box is now 100.7–101.0, entirely above the range high of 100.5. Candles that stay inside it change nothing.
+4. **Reversal:** the first candle that closes **below the box bottom** (100.7), e.g. at 100.6, **sells** at 100.6, even though that is still above the opening range. If the buy is still open, it is closed at the same close (reason "reversed").
+   - A close **above the box top** means the breakout is moving on: a new box starts from that candle.
+5. The reversal trade is held until its own stop-loss, target or 15:15. Nothing more is traded that day.
+
+After a **sell** breakout the box is the mirror: the bottom (lows) comes first, then the top (highs), and a close above the top **buys**.
 
 The breakout trade keeps its own stop and target while the box forms; being stopped out does not cancel the reversal. The breakout must have been traded for a reversal to follow. Entries are at the candle's close. There is no partial booking, break-even stop, trailing stop or time exit.
 
@@ -64,7 +67,6 @@ The breakout itself has no settings: the day's first 1-minute **close** beyond t
 
 | Parameter | Simple meaning | Values the optimiser tries |
 |---|---|---|
-| `cons_bars`: Consolidation (candles) | How many candles make the consolidation box, counting from the first close back inside the range (section 1). The reversal opens on the first close beyond the box on the side opposite the breakout. | 3, 5, 10, 15, 20 |
 | `rev_sl_pct`: Reversal stop-loss | Reversal trades: stop this % from the entry price. | 0.25, 0.4, 0.6, 0.8, 1, 1.5 % |
 | `rev_tgt_pct`: Reversal target | Reversal trades: profit target this % from the entry price. | 0.5, 0.75, 1, 1.5, 2, 3 % |
 
@@ -97,13 +99,12 @@ A trade is closed at the **first** of: its stop-loss, its target, the square-off
 
 ## 5. How the optimiser searches
 
-It works in 4 steps instead of trying every possible mix:
+It works in 3 steps instead of trying every possible mix:
 
 1. **Opening range**: range length (and on MCX the range start).
 2. **Breakout stop % × target %**, on the best picks so far.
-3. **Consolidation length** (3, 5, 10, 15 or 20 candles).
-4. **Reversal stop % × target %**.
-5. Then the **automatic cut-off** (not a search, see 2.4): no new trades from the first hour that lost money in the optimisation period.
+3. **Reversal stop % × target %**. (The consolidation box has nothing to search: it is found automatically.)
+4. Then the **automatic cut-off** (not a search, see 2.4): no new trades from the first hour that lost money in the optimisation period.
 
 A stock takes about five minutes to optimise with 5 years of NSE data. The report shows breakout and reversal trades together, then separately.
 
@@ -158,7 +159,6 @@ The **regime filter** keeps only the regimes that were profitable in the optimis
 | Table | Meaning |
 |---|---|
 | Results by entry time | The chosen settings' trades by the hour they were opened, optimisation and verification side by side, with how many were reversals, **without** the cut-off, so you can see what it removed. *All trades / Breakout / Reversal* shows one kind of trade only. Hours from the cut-off on are marked "cut", and the line under the table says how many trades it removed and what they made. |
-| Consolidation length test | The chosen settings re-run with each consolidation length (3, 5, 10, 15, 20 candles), only the length changed: reversal trades, win %, R per trade and points, plus the whole strategy's R per trade. Judge them on the optimisation columns; picking one from the verification columns makes the verification no longer blind. |
 
 ---
 
@@ -187,7 +187,6 @@ Here **you** choose the values, and ORB Lab simply runs them. There is no search
 | Stop-loss (% from entry) | Entry 1,000 and 0.5% = stop 995 (long) / 1,005 (short). | 0.5 | 0.01–20 |
 | Target (% from entry) | Entry 1,000 and 1% = target 1,010 (long) / 990 (short). | 1 | 0.01–50 |
 | **Reversal trades** | | | |
-| Consolidation (candles) | Candles in the consolidation box after the close back inside the range. The full rule is in section 1. | 5 | 1–120 |
 | Reversal stop-loss (% from entry) | Same as the breakout stop, for reversal trades. | 0.5 | 0.01–20 |
 | Reversal target (% from entry) | Same as the breakout target, for reversal trades. | 1 | 0.01–50 |
 | **Entry cut-off** | | | |
@@ -217,9 +216,8 @@ At most one breakout and one reversal a day. Every trade exits at its stop-loss,
 | By month | Each month's result. Many losing months mean the edge is not steady. |
 | By regime | The result in high-volatility, trending and sideways days (section 6). |
 | By entry time | Trades grouped by the hour they were opened (the first row starts when the opening range ends), with how many were reversals. If the late hours lose, trades taken late in the day are pulling the result down. Use it to decide on your own "No new trades after" time. |
-| Consolidation length test | Your settings run again with each consolidation length (3, 5, 10, 15, 20 and yours), **only the length changed**: reversal trades, win %, R per trade and points, and the whole strategy's R per trade and points. Yours is in bold. Under ~30 reversal trades is too few to judge a length. |
 | Trades | *All trades / Breakout / Reversal* above the table shows one kind of trade only (also in the Optimise report's trades table, where the equity curve follows the filter). Every trade: day, the futures **contract** (commodities only), side, entry and exit time, entry, stop, target and exit prices, **reason** (stop, target, eod = closed at 15:15, or 23:15 on MCX, reversed = closed by a reversal trade the other way), points, R, MFE/MAE, and regime. |
-| Trade chart (under the trades) | Click any trade row (in either tab) to draw that day's 1-minute candles with the **opening range box** (ORB high / low), **entry** (triangle), **stop-loss** (red line, risk zone), **target** (green line, reward zone) and **exit** (dot, green = profit, red = loss). For a reversal trade in *Backtest my settings*, the **breakout** candle it reverses is marked and the **consolidation box** is drawn (amber, dashed) from its first candle to the break; the trades table shows "Reversal · consolidation break". Other trades of that day are faded. The bullet list under the chart spells out the same numbers. *Prev / Next trade* steps through the list. |
+| Trade chart (under the trades) | Click any trade row (in either tab) to draw that day's 1-minute candles with the **opening range box** (ORB high / low), **entry** (triangle), **stop-loss** (red line, risk zone), **target** (green line, reward zone) and **exit** (dot, green = profit, red = loss). For a reversal trade in *Backtest my settings*, the **breakout** candle it reverses is marked and the automatically found **consolidation box** is drawn (amber, dashed) from its top (sell breakouts: its bottom) to the break; the trades table shows "Reversal · consolidation break". Other trades of that day are faded. The bullet list under the chart spells out the same numbers. *Prev / Next trade* steps through the list. |
 
 > **Careful:** if you picked your settings by looking at this same history (or copied them from Optimise), these results include the days the settings were tuned on, so they will look better than live trading. To test fairly, choose settings using an older date range, then run them with **From** set to the days after it.
 

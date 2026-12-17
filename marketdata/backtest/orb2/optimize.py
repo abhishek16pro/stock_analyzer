@@ -11,12 +11,11 @@ single-setup modules (breakout.py, reversal.py) remain for the manual-backtest t
 Search in stages to limit the number of combinations:
   1. opening range (start, minutes)                                                   -> top K
   2. breakout stop % x target %                                                       -> top K
-  3. reversal consolidation length (candles in the box after the close back inside)   -> top K
-  4. reversal stop % x reversal target %                                              -> best
+  3. reversal stop % x reversal target %                                              -> best
   then the entry cut-off (auto_cutoff: the first hour that lost money, optimisation days only).
 (ORB: breakout = the day's first candle close beyond the range; reversal = the opposite trade when the breakout
-fails: price closes back inside the range, consolidates for `cons_bars` candles and closes beyond that box on
-the side opposite the breakout; exits = stop, target or square-off only. The older setups
+stalls in a consolidation box (found automatically, Darvas rule) and closes beyond it on the side opposite the
+breakout; exits = stop, target or square-off only. The older setups
 also search more rules in more stages.)
 All distances are % of price (no ATR), so the same grid fits every stock and commodity.
 Each stage ranks by a robustness score (metrics.score: t-statistic of daily R, minus a drawdown
@@ -76,7 +75,7 @@ SESSION_AXES = {
 # Default entry deadline when the user's own settings start from the defaults (manual backtest).
 DEFAULT_LAST_ENTRY = {"NSE": {"breakout": "12:15", "reversal": "13:30", "orb": "13:30"},
                       "MCX": {"breakout": "21:00", "reversal": "21:00", "orb": "21:00"}}
-STAGE_NAMES = {"orb": ["opening range", "breakout stop-loss & target", "reversal consolidation", "reversal stop-loss & target"],
+STAGE_NAMES = {"orb": ["opening range", "breakout stop-loss & target", "reversal stop-loss & target"],
                "breakout": ["entry rules", "stops, targets, management", "filters, timing"],
                "reversal": ["entry rules", "stops, targets, management", "filters, timing"]}
 
@@ -84,7 +83,6 @@ STAGE_NAMES = {"orb": ["opening range", "breakout stop-loss & target", "reversal
 # Stop and target, % from the entry price (target 0 = none: held to stop / trail / time / square-off).
 SL_PCT = [0.25, 0.4, 0.6, 0.8, 1.0, 1.5]
 TGT_PCT = [0.5, 0.75, 1.0, 1.5, 2.0, 3.0, 0.0]
-CONS_BARS = list(checks.CONS_TEST)          # ORB reversal: candles in the consolidation box
 
 
 def grids(setup: str, session: Session = NSE) -> list[dict]:
@@ -99,12 +97,11 @@ def grids(setup: str, session: Session = NSE) -> list[dict]:
             {**off, "max_hold": 60}]
     if setup == "orb":
         # Breakout (the day's first close beyond the range) + reversal when it fails; exits are stop, target or
-        # square-off only. Searched: the range, the breakout stop/target, the reversal consolidation length and stop/target.
+        # square-off only. Searched: the range, the breakout stop/target and the reversal stop/target.
         tgt = [x for x in TGT_PCT if x > 0]
         return [
             {"or_start": ax["or_start"], "or_min": [5, 10, 15, 20, 30, 45, 60]},
             {"sl_pct": SL_PCT, "tgt_pct": tgt},
-            {"cons_bars": CONS_BARS},
             {"rev_sl_pct": SL_PCT, "rev_tgt_pct": tgt},
         ]
     if setup == "breakout":
@@ -394,12 +391,13 @@ def _describe_orb(c: dict, session: Session, price: float | None) -> list[list[s
     rows = [["Opening range duration", f"{int(c['or_min'])} min ({t(ors)}-{t(ors + c['or_min'])})"],
             ["Breakout trades", "the day's first 1-minute candle close above the range high (buy) or below the "
                                 "range low (sell): enter at that close"],
-            ["Reversal trades", f"the breakout fails: a candle closes back inside the range, the next "
-                                f"{int(c.get('cons_bars', 5))} candles (that one included) form a consolidation box, "
-                                "then a candle closes beyond the box on the side opposite the breakout: enter the "
-                                "opposite trade at that close (an open breakout trade is closed there); a close back "
-                                "beyond the range on the breakout side cancels the box; none if the breakout reached "
-                                "its target"]]
+            ["Reversal trades", "after the breakout, a consolidation box is found automatically (inside or outside "
+                                "the range): its top is the highest high since the breakout, confirmed by 3 candles "
+                                "without a higher high, its bottom the lowest low after that, confirmed by 3 candles "
+                                "without a lower low (sell breakouts: the mirror). A close beyond the box on the side "
+                                "opposite the breakout opens the opposite trade at that close (an open breakout trade "
+                                "is closed there); a close beyond it on the breakout side starts a new box; none if "
+                                "the breakout reached its target"]]
     tg = lambda v: f"{_pct(v)} from entry{ex(v)}" if v else f"none (held to stop or {sq})"  # noqa: E731
     rows += [["Stop-loss", f"{_pct(c['sl_pct'])} from entry{ex(c['sl_pct'])}"],
              ["Target", tg(c.get("tgt_pct"))],
@@ -488,7 +486,6 @@ def optimise_stock(symbol: str, settings: dict | None = None, log=None) -> tuple
             # by entry time WITHOUT the cut-off, so the hours it removed are visible
             entry["by_entry_time"] = {p: checks.by_entry_time(uncut, b.session, first, mk[uncut["day"]] if uncut else None)
                                       for p, mk in (("optimisation", opt), ("verification", ver))}
-            entry["trigger_test"] = checks.trigger_test(b, f, cfg, {"optimisation": opt, "verification": ver}, rk, cost)
         entry["status"] = "ok"
         report["setups"][setup] = entry
 

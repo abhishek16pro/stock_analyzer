@@ -5,7 +5,7 @@ import {
   api, del, post, usePoll,
   type Orb2Meta, type Orb2Metrics, type Orb2Report, type Orb2Robustness, type Orb2Setup, type Orb2SetupReport,
   type Orb2StockRow, type Orb2Study, type Orb2StudyRow, type Orb2Trades,
-  type Orb2EntryTimeRow, type Orb2TriggerTestRow, type Orb2TradeKind, entryRowFor,
+  type Orb2EntryTimeRow, type Orb2TradeKind, entryRowFor,
 } from "@/lib/api";
 import { duration, int, num, ymdhm } from "@/lib/format";
 import { useToast } from "@/components/Toast";
@@ -191,11 +191,11 @@ export default function OrbLabPage() {
             <div className="sub" style={{ lineHeight: 1.5 }}>
               The data is split into an optimisation period and the last {months} month{months === 1 ? "" : "s"} for verification.
               Opening range breakout + reversal, one trade at a time. Breakout: the day&apos;s first 1-minute close beyond the range,
-              entered at that close. Reversal: the breakout fails (a candle closes back inside the range), price consolidates for a few
-              candles (the length is picked per stock), and the first close beyond that box on the side opposite the breakout opens the
-              opposite trade. At most one breakout and one reversal a day. Every trade exits at its
-              stop-loss, its target or the square-off. Rules are chosen in four stages (opening range, breakout stop-loss and target,
-              consolidation length, reversal stop-loss and target), then an entry cut-off at the first hour that lost money, on the optimisation
+              entered at that close. Reversal: after the breakout, a consolidation box is found automatically (Darvas rule: a high and a
+              low each holding for 3 candles), inside or outside the range; a close beyond that box on the side opposite the breakout
+              opens the opposite trade. At most one breakout and one reversal a day. Every trade exits at its
+              stop-loss, its target or the square-off. Rules are chosen in three stages (opening range, breakout stop-loss and target,
+              reversal stop-loss and target), then an entry cut-off at the first hour that lost money, on the optimisation
               period only, scored on consistency, not on the single best profit. Walk-forward: {m.settings.wf_folds} folds, each
               re-optimised on earlier data and tested on the next window. A setting needs at least {m.settings.min_trades.orb ?? 30} trades
               to count.
@@ -616,7 +616,6 @@ function SetupSection({ setup, e, rb, rep, risk, studyId, symbol, onUse }: {
             : <>No entry cut-off: no hour after the first one lost money in the optimisation period, so trades can open until the square-off.</>}
         </div>
       )}
-      {e.trigger_test && <TriggerTestTable rows={e.trigger_test} />}
       {rb && <RobustnessTable rb={rb} />}
 
       {e.stages && e.stages.length > 0 && (
@@ -701,49 +700,6 @@ function EntryTimeTable({ rows, cutoff }: { rows: { optimisation: Orb2EntryTimeR
         </table>
       </div>
       <div className="sub">The chosen settings&apos; trades by the hour they were opened, before any entry cut-off. Hours marked &quot;cut&quot; are left out by the cut-off below.</div>
-    </>
-  );
-}
-
-function TriggerTestTable({ rows }: { rows: { optimisation: Orb2TriggerTestRow[]; verification: Orb2TriggerTestRow[] } }) {
-  const head = ["Reversals", "Win %", "R / trade", "Points", "Strategy R / trade"];
-  const cells = (z: Orb2TriggerTestRow | undefined, muted: boolean) => {
-    const m = muted ? "muted" : "";
-    const r = z?.reversal;
-    return (
-      <>
-        <td className={`num ${m}`}>{int(r?.trades ?? 0)}</td>
-        <td className={`num ${m}`}>{r?.trades ? num(r.win_rate) : "–"}</td>
-        <td className={`num ${muted ? m : toneOf(r?.expectancy_r)}`}>{r?.trades ? signed(r.expectancy_r, 3) : "–"}</td>
-        <td className={`num ${muted ? m : toneOf(r?.net_pts)}`}>{r?.trades ? signed(r.net_pts) : "–"}</td>
-        <td className={`num ${muted ? m : toneOf(z?.all.expectancy_r)}`}>{z?.all.trades ? signed(z.all.expectancy_r, 3) : "–"}</td>
-      </>
-    );
-  };
-  return (
-    <>
-      <h3 className="sect">Consolidation length test</h3>
-      <div className="table-wrap">
-        <table>
-          <thead>
-            <tr><th rowSpan={2}>Consolidation</th><th colSpan={5} className="num muted">Optimisation</th><th colSpan={5} className="num">Verification</th></tr>
-            <tr>{head.map((h) => <th key={`o${h}`} className="num muted">{h}</th>)}{head.map((h) => <th key={`v${h}`} className="num">{h}</th>)}</tr>
-          </thead>
-          <tbody>
-            {rows.optimisation.map((z, i) => (
-              <tr key={z.trigger} style={z.yours ? { fontWeight: 600 } : undefined}>
-                <td>{z.label}{z.yours && <span className="muted"> (chosen)</span>}</td>
-                {cells(z, true)}
-                {cells(rows.verification[i], false)}
-              </tr>
-            ))}
-          </tbody>
-        </table>
-      </div>
-      <div className="sub">
-        The chosen settings re-run with only the consolidation length changed. Under ~30 reversal trades is too few to judge a length.
-        Judge them on the optimisation columns: choosing from the verification columns would make the verification no longer blind.
-      </div>
     </>
   );
 }

@@ -6,3 +6,4 @@ reports/
 __pycache__/
 *.pyc
 data/cache/swing_panel*.npz
+data/cache/opt_*.npz

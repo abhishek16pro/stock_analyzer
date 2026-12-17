@@ -6,25 +6,26 @@ use a later range such as 18:30). Times are bar indices of the symbol's session.
 
 Breakout (the day's first break only): a 1-minute candle closes above the range high (long) or below the range low
   (short), having closed at or inside it on the bar before -> a trade at that close. Later breaks are not traded.
-Reversal (a failed breakout that consolidates, then breaks the other way):
-    1 back inside      after the breakout candle, a candle closes back inside the range (long breakout: below the
-                       range high; short: above the range low). The breakout has failed.
-    2 consolidation    that candle and the next `cons_bars` - 1 candles form the consolidation box (their highest
-                       high and lowest low). A close back beyond the range on the breakout side while the box forms,
-                       or after it formed, cancels it (the breakout is working again): wait for the next close inside.
-    3 box break        the first candle after the box that closes beyond the box on the side OPPOSITE the breakout
-                       (long breakout: below the box low; short: above the box high) -> the opposite trade at that
-                       close. A breakout trade still open is closed at the same close (exit reason "reverse").
-                       A break of the box on the breakout side is not traded.
-  The breakout trade keeps its own stop and target meanwhile. No reversal after the breakout trade reached its
-  target (the breakout worked). A reversal needs the breakout to have been traded.
+Reversal (the breakout stalls in a consolidation, then breaks it the other way): from the breakout candle on, a
+  consolidation box is found automatically with the Darvas box rule (CONFIRM = 3 candles, fixed; no setting), anywhere
+  on the chart: inside or outside the opening range. Long breakout (a short one is the mirror):
+    1 box top          the highest high since the breakout candle (included), confirmed when CONFIRM candles in a
+                       row fail to make a higher high. A higher high restarts the count.
+    2 box bottom       the lowest low after the top, confirmed when CONFIRM candles in a row fail to make a lower low
+                       (counted from that low). A high above the top before the box is complete restarts at step 1.
+    3 box break        after the box is complete: a close below the box bottom -> the reversal (short) at that close;
+                       a breakout trade still open is closed at the same close (exit reason "reverse"). A close above
+                       the box top = the breakout is moving on: a new box starts at step 1 from that candle.
+  Short breakout: the box bottom comes first (lows), then the top (highs); a close above the top -> reversal long.
+  The breakout trade keeps its own stop and target meanwhile (a stopped breakout can still be reversed). No reversal
+  after the breakout trade reached its target (the breakout worked). A reversal needs the breakout to have been traded.
 Entry cut-off: `last_entry` > 0 = no new trade (either kind) from that bar on; 0 = none (trades can open until the
   bar before the square-off). The optimiser sets it (optimize.auto_cutoff).
 Exits: the stop-loss, the target or the square-off, whichever comes first (engine.Book; no partial booking,
   break-even, trailing stop or time exit). Breakout trades use `sl_pct` / `tgt_pct`, reversal trades
   `rev_sl_pct` / `rev_tgt_pct` (all % from the entry price).
 Trades carry `leg` (0 breakout, 1 reversal), `kind` (0 breakout, 1 consolidation break), `breakout_t` (bar of the
-day's breakout) and, for reversals, `cons_t` (first bar of the consolidation), `box_high` / `box_low`.
+day's breakout) and, for reversals, `cons_t` (bar of the box's first extreme), `box_high` / `box_low`.
 """
 from __future__ import annotations
 
@@ -35,22 +36,22 @@ from . import regime as rg
 from .engine import TARGET, Book, params_array
 from .features import Features, opening_range
 
-KEYS = ("or_min", "or_start", "sl_pct", "tgt_pct", "cons_bars", "rev_sl_pct", "rev_tgt_pct", "last_entry")
-DEFAULTS = {"or_min": 15, "or_start": 0, "sl_pct": 0.5, "tgt_pct": 1.0, "cons_bars": 5, "rev_sl_pct": 0.5,
-            "rev_tgt_pct": 1.0, "last_entry": 0}
-CONS_MAX = 120                                       # longest consolidation (candles) the form accepts
+KEYS = ("or_min", "or_start", "sl_pct", "tgt_pct", "rev_sl_pct", "rev_tgt_pct", "last_entry")
+DEFAULTS = {"or_min": 15, "or_start": 0, "sl_pct": 0.5, "tgt_pct": 1.0, "rev_sl_pct": 0.5, "rev_tgt_pct": 1.0,
+            "last_entry": 0}
+CONFIRM = 3                                          # Darvas box: candles that confirm the box top / bottom
 # The shared exit engine also supports partial booking, break-even, trailing stops and time exits: always off here.
 EXITS_OFF = {"part_pct": 0.0, "part_frac": 0.5, "be": 0.0, "trail_pct": 0.0, "trail_after_pct": 0.0, "max_hold": 0.0}
 LEGS = ("breakout", "reversal")
 KINDS = ("breakout", "consolidation break")
 
-# day state per (combination, day): no breakout trade yet / breakout traded, waiting for a close back inside /
-# consolidation box forming / box formed, waiting for its break / finished (reversal taken, or the breakout worked)
-NONE, LIVE, CONS, READY, DONE = 0, 1, 2, 3, 4
+# day state per (combination, day): no breakout trade yet / box top being confirmed / box bottom being confirmed /
+# box complete, waiting for its break / finished (reversal taken, or the breakout worked)
+NONE, TOP, BOTTOM, BOX, DONE = 0, 1, 2, 3, 4
 
 
 def valid(c: dict) -> bool:
-    if c["sl_pct"] <= 0 or c.get("rev_sl_pct", 1) <= 0 or not 1 <= int(c.get("cons_bars", 5)) <= CONS_MAX:
+    if c["sl_pct"] <= 0 or c.get("rev_sl_pct", 1) <= 0:
         return False
     if c.get("last_entry", 0) and c["last_entry"] <= c.get("or_start", 0) + c["or_min"]:
         return False
@@ -78,7 +79,6 @@ def _simulate(b, f, combos, record, regime_kw, cost_pct=0.0):
     ors = P["or_start"][:, 0].astype(int)
     ore = ors + orm                                  # first bar after the range
     H, L, _ = opening_range(f, orm, ors)
-    nbox = P["cons_bars"].astype(int)
     SQUARE_OFF = b.session.square_off
     ok_day = f.valid_day[None, :] & np.isfinite(H) & np.isfinite(L) & (H > L)
     book = Book(C, D, P, record, cost_pct)
@@ -88,10 +88,13 @@ def _simulate(b, f, combos, record, regime_kw, cost_pct=0.0):
     state = np.zeros(sh, np.int8)
     bdir = np.zeros(sh, np.int8)                     # direction of the day's breakout trade
     brk_t = np.full(sh, -1, np.int32)
-    cons_t = np.full(sh, -1, np.int32)               # first bar of the consolidation
-    ncons = np.zeros(sh, np.int32)                   # candles in the box so far
-    box_hi = np.full(sh, np.nan)
-    box_lo = np.full(sh, np.nan)
+    # Darvas box, in breakout-direction prices (a short breakout's prices are negated, so the same rule works):
+    # top = extreme in the breakout direction, bot = extreme the other way
+    top = np.full(sh, np.nan)
+    bot = np.full(sh, np.nan)
+    top_t = np.full(sh, -1, np.int32)                # bar of the box top (chart)
+    n_top = np.zeros(sh, np.int32)                   # candles since the top without a new top
+    n_bot = np.zeros(sh, np.int32)                   # candles since the lowest low after the top without a lower one
 
     for t in range(int(ore.min()), SQUARE_OFF):
         O, Hb, Lb, Cb = b.o[:, t], b.h[:, t], b.l[:, t], b.c[:, t]
@@ -106,43 +109,55 @@ def _simulate(b, f, combos, record, regime_kw, cost_pct=0.0):
             continue
         can = (P["last_entry"] <= 0) | (t < P["last_entry"])
         fill = np.broadcast_to(Cb, sh)
-        Hc, Lc = np.broadcast_to(Hb, sh), np.broadcast_to(Lb, sh)
+        up = bdir > 0
+        hp = np.where(up, Hb, -Lb)                   # this candle in breakout-direction prices
+        lp = np.where(up, Lb, -Hb)
+        cp = np.where(up, Cb, -Cb)
 
         # ---- the breakout trade reached its target on this bar: it worked, no reversal today
-        waiting = (state == LIVE) | (state == CONS) | (state == READY)
+        waiting = (state == TOP) | (state == BOTTOM) | (state == BOX)
         hit = waiting & (prev_pos == bdir) & (book.pos == 0) & (book.last_reason == TARGET)
         state = np.where(hit, DONE, state).astype(np.int8)
+        s0 = np.where(started, state, NONE)          # each candle is handled in the state it started in
 
-        # ---- reversal: a close beyond the formed box, on the side opposite the breakout
-        rev = started & (state == READY) & np.where(bdir > 0, Cb < box_lo, Cb > box_hi)
+        # ---- box complete: a close beyond the bottom = the reversal; beyond the top = a new box from here
+        rev = (s0 == BOX) & (cp < bot)
         if rev.any():
             go = rev & can
             rside = (-bdir).astype(np.int8)
             book.close_now(go & (book.pos != 0) & (book.pos == bdir), fill, t)    # close the breakout if open
             meta = None
             if record:
-                meta = {"regime": reg[:, t], "level": np.where(rside > 0, box_hi, box_lo), "range_high": H,
-                        "range_low": L, "leg": np.ones(sh), "kind": np.ones(sh), "breakout_t": brk_t.astype(float),
-                        "cons_t": cons_t.astype(float), "box_high": box_hi.copy(), "box_low": box_lo.copy()}
+                bh, bl = np.where(up, top, -bot), np.where(up, bot, -top)        # back to real prices
+                meta = {"regime": reg[:, t], "level": np.where(rside > 0, bh, bl), "range_high": H, "range_low": L,
+                        "leg": np.ones(sh), "kind": np.ones(sh), "breakout_t": brk_t.astype(float),
+                        "cons_t": top_t.astype(float), "box_high": bh, "box_low": bl}
             stop = fill * (1 - rside * P["rev_sl_pct"] / 100)
             book.open(go, rside, fill, stop, t, meta=meta, tgt_pct=P["rev_tgt_pct"])
             state = np.where(rev, DONE, state).astype(np.int8)
-
-        # ---- the consolidation: cancelled by a close back beyond the range on the breakout side
-        out = started & np.where(bdir > 0, Cb > H, Cb < L)
-        state = np.where(((state == CONS) | (state == READY)) & out, LIVE, state).astype(np.int8)
-        grow = started & (state == CONS)                                     # one more candle in the box
-        box_hi = np.where(grow, np.fmax(box_hi, Hc), box_hi)
-        box_lo = np.where(grow, np.fmin(box_lo, Lc), box_lo)
-        ncons = np.where(grow, ncons + 1, ncons)
-        inside = started & (state == LIVE) & (t > brk_t) & np.where(bdir > 0, Cb < H, Cb > L)
-        if inside.any():                                                     # back inside: the box starts
-            state = np.where(inside, CONS, state).astype(np.int8)
-            cons_t = np.where(inside, t, cons_t)
-            box_hi = np.where(inside, Hc, box_hi)
-            box_lo = np.where(inside, Lc, box_lo)
-            ncons = np.where(inside, 1, ncons)
-        state = np.where((state == CONS) & (ncons >= nbox), READY, state).astype(np.int8)
+        new_top = ((s0 == BOX) & (cp > top)) | (((s0 == TOP) | (s0 == BOTTOM)) & (hp > top))
+        # ---- box top being confirmed: no higher high for CONFIRM candles; track the lowest low after the top
+        a = (s0 == TOP) & ~new_top
+        lower = a & ~(lp >= bot)                     # also true while bot is still NaN
+        bot = np.where(lower, lp, bot)
+        n_bot = np.where(lower, 0, np.where(a, n_bot + 1, n_bot))
+        n_top = np.where(a, n_top + 1, n_top)
+        to_bottom = a & (n_top >= CONFIRM)
+        state = np.where(to_bottom, BOTTOM, state).astype(np.int8)
+        # ---- box bottom being confirmed: no lower low for CONFIRM candles (counted from that low)
+        c_ = ((s0 == BOTTOM) & ~new_top) | to_bottom
+        low2 = (s0 == BOTTOM) & ~new_top & (lp < bot)
+        bot = np.where(low2, lp, bot)
+        n_bot = np.where(low2, 0, np.where((s0 == BOTTOM) & ~new_top, n_bot + 1, n_bot))
+        state = np.where(c_ & (n_bot >= CONFIRM), BOX, state).astype(np.int8)
+        # ---- a new top (breakout moving on): the box starts again from this candle
+        if new_top.any():
+            state = np.where(new_top, TOP, state).astype(np.int8)
+            top = np.where(new_top, hp, top)
+            top_t = np.where(new_top, t, top_t)
+            bot = np.where(new_top, np.nan, bot)
+            n_top = np.where(new_top, 0, n_top)
+            n_bot = np.where(new_top, 0, n_bot)
 
         # ---- the day's first break: the breakout trade
         prevC = b.cf[:, t - 1]
@@ -160,9 +175,14 @@ def _simulate(b, f, combos, record, regime_kw, cost_pct=0.0):
                         "cons_t": nan, "box_high": nan, "box_low": nan}
             stop = fill * (1 - bside * P["sl_pct"] / 100)
             opened = book.open(go_b, bside, fill, stop, t, meta=meta)
-            state = np.where(opened, LIVE, state).astype(np.int8)
             bdir = np.where(opened, bside, bdir).astype(np.int8)
             brk_t = np.where(opened, t, brk_t)
+            state = np.where(opened, TOP, state).astype(np.int8)          # the box top starts at the breakout candle
+            top = np.where(opened, np.where(bside > 0, Hb, -Lb), top)
+            top_t = np.where(opened, t, top_t)
+            bot = np.where(opened, np.nan, bot)
+            n_top = np.where(opened, 0, n_top)
+            n_bot = np.where(opened, 0, n_bot)
     return book
 
 

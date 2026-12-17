@@ -25,7 +25,7 @@ export interface ChartTrade {
   setup?: string | null;
   break_time?: string | null;    // reversal: the day's breakout it reverses
   kind?: string | null;          // "breakout" / "consolidation break"
-  cons_time?: string | null;     // reversal: first candle of the consolidation box
+  cons_time?: string | null;     // reversal: start of the consolidation box
   box_high?: number | null;
   box_low?: number | null;
 }
@@ -185,7 +185,7 @@ export function TradeChart({ symbol, trade, sameDay, config, title, onPrev, onNe
     if (buf > 0 && Number.isFinite(geo.trigUp)) out.push(`Buffer ${buf}% beyond the range puts the breakout triggers at ${num(geo.trigUp)} / ${num(geo.trigDn)}.`);
     if (trade.setup === "reversal" && trade.break_time)
       out.push(box
-        ? `Reversal of the ${trade.side < 0 ? "upside" : "downside"} breakout at ${trade.break_time}, which failed: price closed back inside the range at ${trade.cons_time}, consolidated between ${num(box.lo)} and ${num(box.hi)}, then closed ${long ? "above" : "below"} that box at ${trade.entry_time}.`
+        ? `Reversal of the ${trade.side < 0 ? "upside" : "downside"} breakout at ${trade.break_time}: price stalled in a consolidation box from ${trade.cons_time} (${num(box.lo)}–${num(box.hi)}, found automatically), then closed ${long ? "above" : "below"} that box at ${trade.entry_time}.`
         : `Reversal of the ${trade.side < 0 ? "upside" : "downside"} breakout at ${trade.break_time}, which failed${trade.kind ? ` (${trade.kind})` : ""}.`);
     out.push(`${trade.setup ? trade.setup[0].toUpperCase() + trade.setup.slice(1) + ": " : ""}${long ? "bought (long)" : "sold short"} at ${num(trade.entry)} on the ${trade.entry_time} candle.`);
     if (trade.stop !== null) out.push(`Stop-loss ${num(trade.stop)}: ${pctOf(geo.risk, trade.entry)} ${long ? "below" : "above"} entry (${num(geo.risk)} pts = 1R).`);
